@@ -158,7 +158,9 @@ export async function checkProseGutterBrowserApi(browserPage) {
       if (fact.custom) {
         const body = fact.pages[0].layouts.find(item => item.key === 'bullets')
         assert.ok(body.runs.every(run => run.size * 72 / 96 === 18), 'custom body retains explicit 18pt')
-        if (fact.imageFirst && fact.width === 160) assert.ok(fact.gap < 33.6, 'custom fixture retains its smaller configured gap')
+        // The wide figure fills its lane; contained 16:9 figures may leave
+        // additional whitespace inside their centered custom-template lane.
+        if (fact.imageFirst && fact.width === 400) assert.ok(fact.gap < 33.6, `custom fixture retains its smaller configured gap: ${JSON.stringify(fact)}`)
       }
     }
   }

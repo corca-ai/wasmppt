@@ -1547,10 +1547,20 @@ try {
     `${JSON.stringify(result.deckEvidence.visualQuality)}\n`,
   )
   assert.equal(result.deckEvidence.cacheable, true)
-  // Continuous prose fits one page without changing source coverage or hidden-page handling.
-  assert.equal(result.deckEvidence.topology.slideCount, 78)
-  assert.equal(result.deckEvidence.topology.presentableSlides.length, result.deckEvidence.topology.slideCount - 1)
-  assert.equal(result.deckEvidence.visualQuality.renderedSlides, 78)
+  // Pagination may improve; preserve logical coverage and continuation ownership.
+  const { pages, slideCount, presentableSlides } = result.deckEvidence.topology
+  assert.equal(pages.length, slideCount)
+  assert.equal(presentableSlides.length, slideCount - 1)
+  assert.equal(result.deckEvidence.visualQuality.renderedSlides, slideCount)
+  const logicalPages = Map.groupBy(pages, deckPage => deckPage.logicalSlideId)
+  assert.equal(logicalPages.size, 64)
+  assert.ok(logicalPages.get('46'.repeat(16)).length > 1)
+  for (const group of logicalPages.values()) {
+    for (const [index, deckPage] of group.entries()) {
+      assert.equal(deckPage.continuationOrdinal, index + 1)
+      assert.equal(deckPage.continuationTotal, group.length)
+    }
+  }
   assert(result.deckEvidence.visualQuality.sourceElements >= 30)
   assert(result.deckEvidence.topology.pages.some((deckPage) => deckPage.hidden))
   assert(

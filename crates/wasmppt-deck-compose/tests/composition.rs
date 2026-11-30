@@ -309,6 +309,8 @@ fn fixture() -> (Vec<u8>, DeckSpec, DeckTemplatePlan, DeckPlan) {
             bleed_frame: None,
             generation_frame: None,
             minimum_font_size: 0,
+            generation_style: Default::default(),
+            list_text_levels: Vec::new(),
             margins: TextMargins::default(),
             text_levels: vec![TemplateTextLevel {
                 level: 0,
@@ -385,6 +387,7 @@ fn fixture() -> (Vec<u8>, DeckSpec, DeckTemplatePlan, DeckPlan) {
                 None
             };
             PlannedFragment {
+            table_row_heights: Vec::new(),
             id: PlannedFragment::expected_id(source_node_id, slice),
             source_node_id,
             slice,
@@ -901,6 +904,7 @@ fn composes_split_editable_table_and_chart_with_live_export_parity() {
         },
     ];
     let table_first = PlannedFragment {
+        table_row_heights: vec![500_000, 1_500_000],
         id: PlannedFragment::expected_id(table_id, FragmentSlice::TableRows { start: 0, end: 2 }),
         source_node_id: table_id,
         slice: FragmentSlice::TableRows { start: 0, end: 2 },
@@ -915,6 +919,7 @@ fn composes_split_editable_table_and_chart_with_live_export_parity() {
         repeat_table_header_rows: 0,
     };
     let table_second = PlannedFragment {
+        table_row_heights: vec![400_000, 1_100_000],
         id: PlannedFragment::expected_id(table_id, FragmentSlice::TableRows { start: 2, end: 3 }),
         source_node_id: table_id,
         slice: FragmentSlice::TableRows { start: 2, end: 3 },
@@ -929,6 +934,7 @@ fn composes_split_editable_table_and_chart_with_live_export_parity() {
         repeat_table_header_rows: 1,
     };
     let chart_fragment = PlannedFragment {
+        table_row_heights: Vec::new(),
         id: PlannedFragment::expected_id(chart_id, FragmentSlice::Whole),
         source_node_id: chart_id,
         slice: FragmentSlice::Whole,
@@ -1013,7 +1019,7 @@ fn composes_split_editable_table_and_chart_with_live_export_parity() {
         .collect::<Vec<_>>();
     assert_eq!(grid_widths.len(), 2);
     assert_ne!(grid_widths[0], grid_widths[1]);
-    assert!(slide_two.contains("val=\"DEE3E7\"") && slide_two.contains("<c:chart"));
+    assert!(slide_two.contains("val=\"FFFFFF\"") && slide_two.contains("<c:chart"));
 
     let direct = PresentationDocument::open_source(Arc::new(overlay.clone())).unwrap();
     assert_fragment_geometry(&direct, &plan);
@@ -1053,22 +1059,42 @@ fn composes_split_editable_table_and_chart_with_live_export_parity() {
             .collect::<Vec<_>>(),
         ["Quarter", "Q2"]
     );
+    assert_eq!(
+        resolved_table
+            .rows
+            .iter()
+            .map(|row| row.height)
+            .collect::<Vec<_>>(),
+        [400_000, 1_100_000]
+    );
     let header = &resolved_table.rows[0].cells[0];
     assert_eq!(
         (header.fill.red, header.fill.green, header.fill.blue),
-        (0xDE, 0xE3, 0xE7)
+        (0xFF, 0xFF, 0xFF)
     );
     let body = &resolved_table.rows[1].cells[0];
     assert_eq!(
         (body.fill.red, body.fill.green, body.fill.blue),
-        (0xF7, 0xF7, 0xF7)
+        (0xFB, 0xFB, 0xFB)
     );
-    let border = header.borders.left.as_ref().unwrap();
-    assert_eq!(
-        (border.color.red, border.color.green, border.color.blue),
-        (0xD7, 0xD7, 0xD7)
+    assert!(header.borders.left.is_none());
+    assert!(header.borders.right.is_none());
+    assert!(header.borders.top.is_none());
+    assert!(header.borders.bottom.is_none());
+    let display = DisplayList::from_slide(&direct_slide.slide);
+    let semantic = display
+        .semantics
+        .iter()
+        .find(|element| element.kind == wasmppt_display::SemanticKind::Table)
+        .unwrap();
+    let commands = &display.commands[semantic.first_command as usize
+        ..(semantic.first_command + semantic.command_count) as usize];
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, DisplayCommand::StrokePreset { .. })),
+        "explicit noFill borders must not acquire fallback strokes"
     );
-    assert_eq!(border.width, 6_350);
     let header_frame = header.text_frame.as_ref().unwrap();
     assert_eq!(
         header_frame.vertical_alignment,
@@ -1081,10 +1107,10 @@ fn composes_split_editable_table_and_chart_with_live_export_parity() {
             header_frame.margin_right,
             header_frame.margin_bottom,
         ),
-        (137_160, 91_440, 137_160, 91_440)
+        (114_300, 63_500, 114_300, 63_500)
     );
     let header_run = &header_frame.paragraphs[0].runs[0];
-    assert!(header_run.style.bold);
+    assert!(!header_run.style.bold);
     assert_eq!(
         (
             header_run.style.color.red,
@@ -1095,6 +1121,7 @@ fn composes_split_editable_table_and_chart_with_live_export_parity() {
     );
     let body_run = &body.text_frame.as_ref().unwrap().paragraphs[0].runs[0];
     assert!(!body_run.style.bold);
+    assert_eq!(header_run.style.font_size, body_run.style.font_size - 100);
     assert_eq!(body_run.style.color, header_run.style.color);
     let resolved_chart = direct_slide
         .slide

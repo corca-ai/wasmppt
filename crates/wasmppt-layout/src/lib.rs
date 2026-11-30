@@ -445,6 +445,8 @@ pub struct ResolvedTableCell {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TableCellBorders {
+    /// Direct cell border markup was authored, including explicit noFill.
+    pub explicit: bool,
     pub left: Option<Stroke>,
     pub right: Option<Stroke>,
     pub top: Option<Stroke>,

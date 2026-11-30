@@ -567,6 +567,38 @@ pub fn validate_deck_plan(
         if !region.frame.is_within(page_bounds)
             || !valid_bleed
             || region.accepts.is_empty()
+            || [
+                region.generation_style.body_font_size,
+                region.generation_style.table_font_size,
+                region.generation_style.caption_font_size,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|size| size == 0 || size > 40_000)
+            || region.role == crate::RegionRole::Body
+                && region
+                    .generation_style
+                    .body_font_size
+                    .is_some_and(|size| size < region.minimum_font_size)
+            || [
+                region.generation_style.block_gap,
+                region.generation_style.caption_gap,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|gap| gap < 0 || gap > plan.page_size.height)
+            || region
+                .generation_style
+                .min_text_width_percent
+                .is_some_and(|percent| !(1..100).contains(&percent))
+            || region
+                .generation_style
+                .column_gap
+                .is_some_and(|gap| gap < 0 || gap > plan.page_size.width)
+            || region
+                .generation_style
+                .math_gap
+                .is_some_and(|gap| gap < 0 || gap > plan.page_size.height)
             || region.generation_frame.is_some_and(|frame| {
                 !frame.is_within(page_bounds) || !region.frame.is_within(frame)
             })
@@ -984,6 +1016,31 @@ fn validate_fragment(
             Some(fragment.source_node_id),
             "table continuation header metadata is inconsistent",
         );
+    }
+    if !fragment.table_row_heights.is_empty() {
+        let expected_rows = match (&indexed.node.content, fragment.slice) {
+            (SemanticContent::Table(table), FragmentSlice::Whole) => table.rows.len(),
+            (SemanticContent::Table(_), FragmentSlice::TableRows { start, end }) => {
+                end.saturating_sub(start) as usize + fragment.repeat_table_header_rows as usize
+            }
+            _ => 0,
+        };
+        let height = fragment
+            .table_row_heights
+            .iter()
+            .try_fold(0i64, |sum, row| sum.checked_add(*row));
+        if expected_rows != fragment.table_row_heights.len()
+            || fragment.table_row_heights.iter().any(|height| *height <= 0)
+            || height != Some(fragment.frame.height)
+        {
+            plan_error(
+                report,
+                DeckDiagnosticCode::PLAN_INVALID_GEOMETRY,
+                Some(target.page_id),
+                Some(fragment.source_node_id),
+                "planned table row heights must match the visible row inventory and exact table height",
+            );
+        }
     }
     if !valid_fragment_choice_kind(indexed.node, fragment) {
         plan_error(

@@ -1872,6 +1872,7 @@ mod tests {
         let choice = wasmppt_deck::TypeChoice { font_size: 2_000 };
         let fragment =
             |fragment_id: u8, node_id: u8, x: i64, width: i64| wasmppt_deck::PlannedFragment {
+                table_row_heights: Vec::new(),
                 id: id(fragment_id),
                 source_node_id: id(node_id),
                 slice: wasmppt_deck::FragmentSlice::Whole,
@@ -2077,6 +2078,8 @@ mod tests {
             bleed_frame: None,
             generation_frame: None,
             minimum_font_size: 0,
+            generation_style: Default::default(),
+            list_text_levels: Vec::new(),
             margins: TextMargins::default(),
             text_levels: vec![],
             accepts: vec![SemanticRole::Prose, SemanticRole::Diagram],

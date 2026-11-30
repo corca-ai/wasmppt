@@ -61,6 +61,10 @@ cases and the independent `WithMaster.pptx` browser corpus check these rules; th
 Office pixel fidelity. The inheritance model is also described by
 [python-pptx's placeholder documentation](https://python-pptx.readthedocs.io/en/latest/dev/analysis/placeholders/index.html).
 
+Table cell borders retain whether direct border markup was authored. Explicit `a:noFill`
+lines remain absent in WPDL/Canvas and offline output; they do not trigger the legacy
+unstyled-cell grid fallback. Individually authored visible borders retain their color and width.
+
 ## Dependency invalidation
 
 The OPC graph is inverted once. `invalidated_slides(part_name)` walks reverse internal

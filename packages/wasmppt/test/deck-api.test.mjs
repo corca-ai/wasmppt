@@ -113,7 +113,7 @@ test('purpose controls heading, body and explicit caption sizes through immutabl
     ] }],
   }
   for (const [presentation, sizes] of [
-    ['conference', [3000, 2400, 1800]], ['seminar', [2800, 2000, 1600]], ['handout', [2600, 1800, 1400]],
+    ['conference', [3000, 2800, 1800]], ['seminar', [2800, 2400, 1600]], ['handout', [2600, 2200, 1400]],
   ]) {
     const snapshot = await replace(deck, template, { ...content, layout: { presentation, imageFit: 'contain' } })
     assert.deepEqual(snapshot.failedSlides, [])

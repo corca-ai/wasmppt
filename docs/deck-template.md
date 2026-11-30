@@ -95,7 +95,7 @@ diagnostics and `cacheable = false`. Active-content-bearing input is never cache
 The cache key hashes the POTX bytes, Starter validator version, WDTP schema version, compiler and
 OPC engine versions, and policy identifier. Plan and child identities derive from that key or the
 template hash plus semantic identifiers, never collection positions or visible names. The same
-Rust implementation and WDTP v5 encoder compile for native and `wasm32-unknown-unknown`, giving
+Rust implementation and WDTP v6 encoder compile for native and `wasm32-unknown-unknown`, giving
 both hosts one deterministic cache boundary. Starter v2 is intentionally not decoded as v3.
 
 ## Verification
@@ -135,3 +135,45 @@ uses planner policy. Generation bounds opt into the document-wide presentation-p
 typography and measured title reclamation described by [layout](deck-layout.md). Built-in
 purpose variants keep the same three layout contracts and safe decorative assets. This extension is a semantic generation instruction; ordinary PPTX
 rendering never enlarges a shape because of it.
+
+The same `region` extension accepts optional `mediaAlign` and `mathAlign` values
+`start`, `center`, or `end`, plus nonnegative EMU `columnGap` and `mathGap` values.
+The former aligns complete contained media and display formulas to their lane;
+the latter controls horizontal media/text spacing and space around display math.
+Gaps cannot exceed the corresponding slide dimension. Malformed values reject the
+profile instead of silently selecting defaults. Missing attributes preserve the
+previous planner policy. These values are encoded in WDTP and participate in
+template identity, measurement, pagination and the immutable exported geometry.
+
+Optional `minTextWidthPercent` (1–99) reserves that percentage of the complete body
+frame for ordinary text in horizontal image/text compositions, in either source
+order. The gutter is separate. Image containment preserves the intrinsic aspect;
+this rule changes the allocation, not the image ratio. Without the attribute,
+text width continues to follow measured demand alone.
+
+DrawingML `a:lstStyle/a:lvlNpPr` margins and hanging indents are compiled separately
+from ordinary `a:pPr` paragraph overrides. Generated lists use their authored level
+style, while ordinary prose keeps its own paragraph indentation. The measured wrap
+width, editable PPTX paragraphs, and shared browser text plan honor the same hanging
+indent, including unmarked continuation blocks within an item.
+
+Percentage line spacing in `a:lnSpc/a:spcPct` is retained in compiled text styles.
+The semantic planner reserves the corresponding measured line height and the
+composer writes that same spacing into editable PPTX paragraphs.
+
+List `a:spcAft/a:spcPts` is retained independently of line spacing. The planner
+reserves it once per visible item and the composer emits it on the item's last
+paragraph, so wrapped lines and extra paragraphs within an item do not acquire
+inter-item spacing. Nested lists use the corresponding authored level.
+
+`blockGap` sets the vertical gap between ordinary semantic blocks; `captionGap`
+sets the smaller gap within media/caption groups. They are optional nonnegative
+EMU values bounded by slide height. `mathGap` retains the larger equation clearance.
+A list's final paragraph does not emit item spacing, so only the block gap separates
+it from the next paragraph or table. The planner reserves the same single boundary.
+
+The optional `bodyFontSize`, `tableFontSize` and `captionFontSize` attributes specify preferred
+role sizes in hundredths of a point (1–40,000). A body region’s preference must be at least `minFontSize`.
+They are compiled and encoded in WDTP alongside the geometry policy. A body preference opts
+into the authored minimum; missing role preferences fall back to presentation-purpose targets.
+The planner resolves candidate type before scoring and pagination, without a post-selection refit.

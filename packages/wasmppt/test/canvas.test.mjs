@@ -170,6 +170,19 @@ test('rich-text layout wraps Latin titles inside the text frame', async () => {
   const wrapped = await buildRichTextLayout(context, wrappedCommand)
   assert.equal(wrapped.runs.find(run => run.text === 'alpha').x, 4)
   assert.equal(wrapped.runs.find(run => run.text === 'beta').x, 0)
+  const listCommand = command('alpha beta gamma delta epsilon', 14)
+  Object.assign(listCommand.frame.paragraphs[0], {
+    bullet: '•', marginLeft: 4 * 9525, indent: -4 * 9525,
+  })
+  const list = await buildRichTextLayout(context, listCommand)
+  const starts = new Map()
+  for (const run of list.runs) {
+    if (run.sourceStart !== undefined && run.text.trim() && !starts.has(run.baseline)) {
+      starts.set(run.baseline, run.x)
+    }
+  }
+  assert.ok(starts.size >= 2)
+  assert.deepEqual([...starts.values()], [...starts.values()].map(() => 4))
   const compact = await buildRichTextLayout(context, command(' after formula', 30))
   assert.equal(compact.runs.find(run => run.text === 'after').x, 0)
 })

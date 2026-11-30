@@ -169,6 +169,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bleed_frame: None,
             generation_frame: None,
             minimum_font_size: 0,
+            generation_style: Default::default(),
+            list_text_levels: Vec::new(),
             margins: TextMargins::default(),
             text_levels: vec![TemplateTextLevel {
                 level: 0,
@@ -215,6 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 frame,
                 fragments: vec![
                     PlannedFragment {
+                        table_row_heights: Vec::new(),
                         id: PlannedFragment::expected_id(node_id, slice),
                         source_node_id: node_id,
                         slice,
@@ -229,6 +232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         repeat_table_header_rows: 0,
                     },
                     PlannedFragment {
+                        table_row_heights: Vec::new(),
                         id: PlannedFragment::expected_id(
                             table_id,
                             FragmentSlice::TableRows { start: 0, end: 2 },
@@ -246,6 +250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         repeat_table_header_rows: 0,
                     },
                     PlannedFragment {
+                        table_row_heights: Vec::new(),
                         id: PlannedFragment::expected_id(chart_id, FragmentSlice::Whole),
                         source_node_id: chart_id,
                         slice: FragmentSlice::Whole,

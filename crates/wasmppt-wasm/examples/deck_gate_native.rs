@@ -218,7 +218,7 @@ fn assert_layout_quality(
             }
         }
 
-        let mut slot_loads = BTreeMap::<u16, u32>::new();
+        let mut slot_extents = BTreeMap::<u16, (i64, i64)>::new();
         let mut tables_on_page = BTreeSet::new();
         let mut page_frames = Vec::new();
         for region in &page.regions {
@@ -350,7 +350,15 @@ fn assert_layout_quality(
                         .push((start, end));
                 }
                 if let RegionPlacement::Slot(slot) = region.placement {
-                    *slot_loads.entry(slot).or_default() += fragment_units(fragment.slice);
+                    let top = fragment.frame.y;
+                    let bottom = top.saturating_add(fragment.frame.height);
+                    slot_extents
+                        .entry(slot)
+                        .and_modify(|extent| {
+                            extent.0 = extent.0.min(top);
+                            extent.1 = extent.1.max(bottom);
+                        })
+                        .or_insert((top, bottom));
                 }
             }
         }
@@ -369,13 +377,23 @@ fn assert_layout_quality(
 
         if page.topology.kind == LayoutTopology::FlowColumns {
             flow_pages += 1;
-            if slot_loads.len() != usize::from(page.topology.slot_count) {
+            if slot_extents.len() != usize::from(page.topology.slot_count) {
                 return Err("flow-column page left a selected column empty".into());
             }
-            let minimum = slot_loads.values().copied().min().unwrap_or_default();
-            let maximum = slot_loads.values().copied().max().unwrap_or_default();
+            // Prose bytes, list items and table rows are different units. Compare
+            // actual occupied column heights when heterogeneous blocks share a page.
+            let heights = slot_extents
+                .values()
+                .map(|(top, bottom)| bottom.saturating_sub(*top))
+                .collect::<Vec<_>>();
+            let minimum = heights.iter().copied().min().unwrap_or_default();
+            let maximum = heights.iter().copied().max().unwrap_or_default();
             if minimum == 0 || maximum > minimum.saturating_mul(2).saturating_add(1) {
-                return Err(format!("flow columns are visibly unbalanced: {slot_loads:?}").into());
+                return Err(format!(
+                    "flow columns are visibly unbalanced: {heights:?}; logical={}",
+                    page.logical_slide_id
+                )
+                .into());
             }
         }
     }

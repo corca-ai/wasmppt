@@ -594,7 +594,9 @@ describe('wasmppt workerd adapter', () => {
       .toBeLessThanOrEqual(env.DECK_GATE_EXPORT_BUDGET_MS)
     expect(engine.release_deck_template(template)).toBe(true)
     console.log(`DECK_GATE_WORKERD:${JSON.stringify(evidence)}`)
-  })
+    // Seven plan/resolve/export samples have independent 2s/3s/3s stage budgets.
+    // The harness deadline covers the aggregate without relaxing those assertions.
+  }, 60_000)
 
   it('enforces the warm Cloudflare workerd release budget with raw samples', async () => {
     const samplesMs: number[] = []

@@ -88,11 +88,11 @@ impl DeckPlanner {
         }
         let mut size = preferred;
         loop {
-            if size == floor
-                && let Some(mut fitted) = floor_fit.take()
-            {
-                fitted.score.typography = quality::compression_demerits(preferred, size);
-                return Ok(Some(fitted));
+            if size == floor {
+                if let Some(mut fitted) = floor_fit.take() {
+                    fitted.score.typography = quality::compression_demerits(preferred, size);
+                    return Ok(Some(fitted));
+                }
             }
             record_trial(self, measurer, candidate_count)?;
             let mut region = request.region.clone();

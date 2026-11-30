@@ -72,7 +72,7 @@ impl DeckPlanner {
             let mut reserved = 0i64;
             let mut tables_on_page = target.tables_on_page.clone();
             let mut text_fits = true;
-            let mut previous_role = group.units[media_count - 1].node.role;
+            let mut previous_node = group.units[media_count - 1].node;
             for unit in &group.units[media_count..] {
                 let repeat = repeated_table_header_rows(unit.node, unit.slice, &tables_on_page);
                 if matches!(unit.node.content, SemanticContent::Table(_)) {
@@ -97,8 +97,13 @@ impl DeckPlanner {
                     text_fits = false;
                     break;
                 }
-                let gap = self.block_gap(target.region, Some(previous_role), Some(unit.node.role));
-                previous_role = unit.node.role;
+                let gap = self.block_gap(
+                    target.region,
+                    Some(previous_node),
+                    Some(unit.node),
+                    target.relations,
+                );
+                previous_node = unit.node;
                 reserved = reserved.saturating_add(measured.height).saturating_add(gap);
                 tails.push((unit, measured, repeat, gap));
             }
@@ -268,8 +273,9 @@ impl DeckPlanner {
         let tail_target = FitTarget {
             y: heading.bottom.saturating_add(self.block_gap(
                 target.region,
-                prefix.units.last().map(|unit| unit.node.role),
-                tail.units.first().map(|unit| unit.node.role),
+                prefix.units.last().map(|unit| unit.node),
+                tail.units.first().map(|unit| unit.node),
+                target.relations,
             )),
             ..*target
         };

@@ -168,6 +168,14 @@ atomic blocks or non-peer content that can restore its eligibility.
 Text advances are cached by source slice, region and type size. Text/table height measurements
 reuse width-dependent results across remaining frame heights; media retains both dimensions in
 its cache key because contain fitting depends on height. Both caches retain explicit bounds.
+Host text advances also share a planning-pass cache keyed by exact text, resolved family,
+size, bold and italic style. Overlapping list slices and typography candidates therefore
+reuse identical measurements. This cache retains at most 4,096 entries and 256 KiB of owned
+text/family bytes; reaching either bound simply resumes direct measurement. It is discarded
+between planning passes so an edit or newly available font cannot inherit stale advances.
+Every lookup still contributes its width to the measurement digest, preserving plan identity
+and deterministic output. Host callbacks must return stable widths for identical inputs
+within a synchronous planning pass.
 Same-role continuous content uses equal-width flow columns; weighted splits
 require separate content groups with distinct semantic roles. Peer and gallery groups
 occupy distinct slots; and media/text candidates
@@ -199,7 +207,11 @@ Image lanes with explicit `mediaAlign` use snug, aspect-aware contain slots on t
 widths do not exceed the width that the image can occupy at the available height, keeping the
 visible image/text gutter equal to the planned column gap. Captions share the image's leading
 guide; no unused contain height separates the image from its caption. POTX `mediaAlign` selects the media guide. Display equations use `mathAlign` and
-reserve `mathGap` before and after neighbouring blocks. These gaps participate in fitting and pagination.
+reserve `mathGap` before and after neighbouring blocks. The smaller `captionGap` applies
+only between a caption and its associated subject. Explicit caption relations identify that
+subject in either source order; without a relation, an immediately following figure/math
+caption retains the conventional subject-first association. A caption followed by unrelated
+prose, a table or another image receives the ordinary block gap. These gaps participate in fitting and pagination.
 Multi-image, gallery, caption and card bodies retain their existing topology policies. Contain whitespace, relation distance, visual
 imbalance, and complexity are scored after readability. Gallery candidates enumerate bounded
 source-ordered justified rows, transposed columns, equal grids, and dimension-floor-aware tracks.
@@ -322,7 +334,11 @@ Tables start at their lane's left guide and use the measured preferred width, in
 padding, capped by the available body width. Height is remeasured at that accepted width before
 fitting and pagination. Column weights come from the complete source table, shared by planning
 and composition, so continued pages keep identical column guides. Row wrapping excludes cell
-padding from the available text width. Short tables do not stretch to fill the content envelope.
+padding from the available text width. When browser measurement is enabled, table width demand
+and row wrapping use the same resolved host advances as editable body text, including rich-run
+marks and the table's regular base style. Accepted row-height metadata uses that same path;
+character-class estimates cannot stand in for available host measurements. Header and repeated-header
+measurements use the same smaller font size as composition, including at wrapping boundaries. Short tables do not stretch to fill the content envelope.
 Table-wide pages may include explanations, lists, code, sections, media, and independent tables
 in source order. Adjacent rows coalesce only within the same source table; unrelated blocks keep
 their own fitted groups and type choices. Header repetition is tracked independently for each

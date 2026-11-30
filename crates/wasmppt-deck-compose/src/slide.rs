@@ -559,22 +559,11 @@ impl SlideWriter<'_> {
             rule_positions.push(frame.y + row_heights.iter().take(visible_headers).sum::<i64>());
         }
         for y in rule_positions {
-            let mut x = frame.x;
-            for width in &column_widths {
-                // Match the cell text guide and leave a small gap at each column boundary.
-                let inset = 114_300.min(width.saturating_sub(1) / 4);
-                self.table_header_rules.push((
-                    EmuRect {
-                        x: x + inset,
-                        y,
-                        width: width - 2 * inset,
-                        height: 0,
-                    },
-                    0x000000,
-                ));
-                x += width;
+            for segment in table_rule_segments(frame, &column_widths, y) {
+                self.table_header_rules.push((segment, 0x000000));
             }
         }
+
         let mut body_style = region.text_levels.first().cloned().unwrap_or_default();
         body_style.color = Some(TemplateTextColor {
             scheme: None,
@@ -600,11 +589,10 @@ impl SlideWriter<'_> {
                     &paragraph,
                     Some(&body_style),
                     None,
-                    Some(if header {
-                        fragment.type_choice.font_size.saturating_sub(100).max(100)
-                    } else {
-                        fragment.type_choice.font_size
-                    }),
+                    Some(wasmppt_deck::table_row_font_size(
+                        fragment.type_choice.font_size,
+                        header,
+                    )),
                     false,
                 )?;
                 self.xml.push_str("</a:txBody><a:tcPr anchor=\"ctr\" marL=\"114300\" marR=\"114300\" marT=\"63500\" marB=\"63500\">");
@@ -1389,6 +1377,27 @@ const fn chart_kind(kind: ChartKind) -> EditableChartKind {
     }
 }
 
+fn table_rule_segments(frame: EmuRect, widths: &[i64], y: i64) -> Vec<EmuRect> {
+    let mut x = frame.x;
+    widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| {
+            let inset = 114_300.min(width.saturating_sub(1) / 4);
+            let left = if index == 0 { 0 } else { inset };
+            let right = if index + 1 == widths.len() { 0 } else { inset };
+            let segment = EmuRect {
+                x: x + left,
+                y,
+                width: width - left - right,
+                height: 0,
+            };
+            x += width;
+            segment
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1405,6 +1414,25 @@ mod tests {
             split: wasmppt_deck::SplitPolicy::Never,
             content,
         }
+    }
+
+    #[test]
+    fn table_rules_reach_outer_guides_and_break_only_between_columns() {
+        let frame = EmuRect {
+            x: 600_000,
+            y: 100_000,
+            width: 3_000_000,
+            height: 800_000,
+        };
+        let segments = table_rule_segments(frame, &[1_000_000; 3], frame.y + frame.height);
+        assert_eq!(segments[0].x, frame.x);
+        assert_eq!(segments[2].x + segments[2].width, frame.x + frame.width);
+        for pair in segments.windows(2) {
+            assert_eq!(pair[1].x - pair[0].x - pair[0].width, 228_600);
+        }
+        let single = table_rule_segments(frame, &[frame.width], frame.y);
+        assert_eq!(single[0].x, frame.x);
+        assert_eq!(single[0].width, frame.width);
     }
 
     #[test]

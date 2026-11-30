@@ -16,6 +16,7 @@ use std::{fmt, sync::Arc};
 pub use media::{inspect_jpeg_size, inspect_media_size};
 pub use table::{
     TABLE_CELL_PADDING_X, TABLE_CELL_PADDING_Y, table_column_weights, table_column_widths,
+    table_row_font_size,
 };
 pub use validate::{validate_deck_plan, validate_deck_spec};
 pub use wire::{WireError, WireErrorKind};

@@ -3,6 +3,7 @@
 //! The planner evaluates a small generic candidate family over template-owned frames. It never
 //! depends on a DOM, host font APIs, or a product slide-count limit.
 
+mod advances;
 mod cards;
 mod flow;
 mod measure;
@@ -1443,7 +1444,7 @@ impl DeckPlanner {
         }
         let mut cursors = frames.iter().map(|frame| frame.y).collect::<Vec<_>>();
         let mut placements = Vec::new();
-        let mut previous_roles = vec![None; frames.len()];
+        let mut previous_nodes = vec![None; frames.len()];
         let mut tables_on_page = BTreeSet::new();
         let mut reductions = Vec::new();
         let mut width_loss = 0u64;
@@ -1487,11 +1488,13 @@ impl DeckPlanner {
                     y: cursors[slot].saturating_add(
                         self.block_gap(
                             region,
-                            previous_roles[slot],
-                            group.units.first().map(|unit| unit.node.role),
+                            previous_nodes[slot],
+                            group.units.first().map(|unit| unit.node),
+                            relations,
                         )
                         .saturating_sub(self.policy.gap),
                     ),
+                    relations,
                     tables_on_page: &tables_on_page,
                     center_single_statement: groups.len() == 1,
                 },
@@ -1526,7 +1529,7 @@ impl DeckPlanner {
                 );
             }
             cursors[slot] = fitted.bottom.saturating_add(self.policy.gap);
-            previous_roles[slot] = group.units.last().map(|unit| unit.node.role);
+            previous_nodes[slot] = group.units.last().map(|unit| unit.node);
         }
         let alignment_loss = normalize_matching_media(
             groups,
@@ -1568,8 +1571,9 @@ impl DeckPlanner {
     fn block_gap(
         &self,
         region: &TemplateRegion,
-        before: Option<SemanticRole>,
-        after: Option<SemanticRole>,
+        before: Option<&SemanticNode>,
+        after: Option<&SemanticNode>,
+        relations: &[MediaTextRelation],
     ) -> Emu {
         let (Some(before), Some(after)) = (before, after) else {
             // A sentinel gap is added then removed by the shared fitting loop.
@@ -1577,9 +1581,33 @@ impl DeckPlanner {
         };
         let style = region.generation_style;
         let ordinary = style.block_gap.unwrap_or(self.policy.gap);
-        if before == SemanticRole::Caption || after == SemanticRole::Caption {
+        let (caption, subject) = if after.role == SemanticRole::Caption {
+            (after, before)
+        } else {
+            (before, after)
+        };
+        let explicit = relations
+            .iter()
+            .filter(|relation| relation.explicit_caption && relation.text_node_id == caption.id);
+        let has_explicit = explicit.clone().next().is_some();
+        let caption_pair = caption.role == SemanticRole::Caption
+            && (explicit
+                .clone()
+                .any(|relation| relation.media_node_id == subject.id)
+                || !has_explicit
+                    && after.role == SemanticRole::Caption
+                    && matches!(
+                        before.role,
+                        SemanticRole::Figure
+                            | SemanticRole::Chart
+                            | SemanticRole::Diagram
+                            | SemanticRole::DisplayMath
+                    ));
+        if caption_pair {
             style.caption_gap.unwrap_or(self.policy.gap)
-        } else if before == SemanticRole::DisplayMath || after == SemanticRole::DisplayMath {
+        } else if before.role == SemanticRole::DisplayMath
+            || after.role == SemanticRole::DisplayMath
+        {
             style.math_gap.unwrap_or(ordinary).max(ordinary)
         } else {
             ordinary
@@ -1685,8 +1713,9 @@ impl DeckPlanner {
                                 )
                                 .saturating_add(self.block_gap(
                                     target.region,
-                                    Some(group.units[unit_index + offset].node.role),
-                                    Some(following.node.role),
+                                    Some(group.units[unit_index + offset].node),
+                                    Some(following.node),
+                                    target.relations,
                                 ));
                         }
                     }
@@ -1846,8 +1875,9 @@ impl DeckPlanner {
                     })
                     .saturating_add(self.block_gap(
                         target.region,
-                        Some(unit.node.role),
-                        group.units.get(unit_index + 1).map(|next| next.node.role),
+                        Some(unit.node),
+                        group.units.get(unit_index + 1).map(|next| next.node),
+                        target.relations,
                     ));
             }
             if !overflow {
@@ -2108,12 +2138,23 @@ impl DeckPlanner {
             )
             .map_err(|failure| measure_error(failure, text_unit.node.id))?
             .height;
+        let block_gap = self.block_gap(
+            target.region,
+            Some(media_unit.node),
+            Some(text_unit.node),
+            target.relations,
+        );
+        let column_gap = target
+            .region
+            .generation_style
+            .column_gap
+            .unwrap_or(self.policy.gap);
         let stacked_slot = inset_frame(
             EmuRect {
                 height: remaining
                     .height
                     .saturating_sub(caption_height)
-                    .saturating_sub(self.policy.gap),
+                    .saturating_sub(block_gap),
                 ..remaining
             },
             margins,
@@ -2140,10 +2181,10 @@ impl DeckPlanner {
             .unwrap_or(1)
             .max(self.policy.readable_media_floor);
         let media_width = visible_width.saturating_add(horizontal_margins);
-        if media_width.saturating_add(self.policy.gap) >= remaining.width {
+        if media_width.saturating_add(column_gap) >= remaining.width {
             return Ok(None);
         }
-        let frames = split_pair(remaining, self.policy.gap, media_width, true);
+        let frames = split_pair(remaining, column_gap, media_width, true);
         let Some(media) = contain_aligned(
             inset_frame(frames[0], margins),
             source_size,
@@ -3640,6 +3681,7 @@ struct FitTarget<'a> {
     frames: &'a [EmuRect],
     lane: usize,
     y: Emu,
+    relations: &'a [MediaTextRelation],
     tables_on_page: &'a BTreeSet<StableId>,
     center_single_statement: bool,
 }
@@ -4829,7 +4871,7 @@ mod tests {
         let fragment = fragments(&plan.pages[0])
             .find(|f| f.source_node_id == id(4))
             .unwrap();
-        assert_eq!(fragment.table_row_heights, [431_800, 736_600]);
+        assert_eq!(fragment.table_row_heights, [416_560, 736_600]);
         assert_eq!(
             fragment.table_row_heights.iter().sum::<i64>(),
             fragment.frame.height
@@ -4840,6 +4882,71 @@ mod tests {
         let mut invalid = plan.clone();
         invalid.pages[0].regions[0].fragments[0].table_row_heights[1] += 1;
         assert!(!validate_deck_plan(&spec, &template, &invalid, &limits()).is_valid());
+    }
+
+    #[test]
+    fn caption_spacing_stays_with_its_subject_and_not_the_following_block() {
+        let mut template = template(5_500_000);
+        let region = &mut template.regions[1];
+        region.generation_style.block_gap = Some(228_600);
+        region.generation_style.caption_gap = Some(76_200);
+        let planner = DeckPlanner::default();
+        let figure = figure_node(4, 90, "Figure");
+        let other = figure_node(5, 91, "Another figure");
+        let caption = text_node(6, SemanticRole::Caption, SplitPolicy::Never, "Caption");
+        let prose = text_node(7, SemanticRole::Prose, SplitPolicy::Text, "Next paragraph.");
+        let table = table_node(8, 2, 1);
+        let relations = [MediaTextRelation {
+            media_node_id: figure.id,
+            text_node_id: caption.id,
+            proximity: MediaTextProximity::AdjacentBlocks,
+            text_side: MediaTextSide::AfterMedia,
+            explicit_caption: true,
+        }];
+        for (before, after) in [(&figure, &caption), (&caption, &figure)] {
+            assert_eq!(
+                planner.block_gap(region, Some(before), Some(after), &relations),
+                76_200
+            );
+        }
+        for (before, after) in [
+            (&caption, &prose),
+            (&caption, &table),
+            (&caption, &other),
+            (&other, &caption),
+        ] {
+            assert_eq!(
+                planner.block_gap(region, Some(before), Some(after), &relations),
+                228_600
+            );
+        }
+        let shared = [
+            relations[0].clone(),
+            MediaTextRelation {
+                media_node_id: other.id,
+                ..relations[0].clone()
+            },
+        ];
+        for relations in [shared.clone(), [shared[1].clone(), shared[0].clone()]] {
+            for subject in [&figure, &other] {
+                assert_eq!(
+                    planner.block_gap(region, Some(subject), Some(&caption), &relations),
+                    76_200
+                );
+                assert_eq!(
+                    planner.block_gap(region, Some(&caption), Some(subject), &relations),
+                    76_200
+                );
+            }
+        }
+        assert_eq!(
+            planner.block_gap(region, Some(&figure), Some(&caption), &[]),
+            76_200
+        );
+        assert_eq!(
+            planner.block_gap(region, Some(&caption), Some(&other), &[]),
+            228_600
+        );
     }
 
     #[test]
@@ -5307,6 +5414,7 @@ mod tests {
                                 frames: &[frame],
                                 lane: 0,
                                 y: frame.y,
+                                relations: &[],
                                 tables_on_page: &BTreeSet::new(),
                                 center_single_statement: false,
                             },
@@ -9165,7 +9273,7 @@ mod tests {
         }
     }
 
-    fn table_node(identity: u8, rows: u8, header_rows: u32) -> SemanticNode {
+    pub(crate) fn table_node(identity: u8, rows: u8, header_rows: u32) -> SemanticNode {
         let source = range(u32::from(identity) * 10);
         SemanticNode {
             id: id(identity),

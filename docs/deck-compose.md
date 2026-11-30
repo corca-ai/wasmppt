@@ -82,7 +82,8 @@ does not redistribute that height using character-count heuristics. Native manua
 plans without row metadata retain the legacy proportional fallback. The weighted geometry consumes the exact planned frame, retains declared cell
 alignment, and never turns a continued page into multiple independently editable tables.
 Black half-point rules separate headers from body and close the bottom edge, with one segment
-per column inset to the text guide. These editable line decorations are appended after source-owned
+per column. The outer endpoints meet the table frame; only internal column boundaries
+are inset to leave a small break. These editable line decorations are appended after source-owned
 shapes so they cannot shift the shape IDs used by the accepted plan.
 
 Bar, column, line, area, pie, doughnut, and scatter nodes become native chart graphic frames.

@@ -97,6 +97,21 @@ export async function checkProseGutterBrowserApi(browserPage) {
         }
         results.push({ kind: 'preferred', presentation, sizes })
       }
+      for (const presentation of ['conference', 'seminar', 'handout']) {
+        const table = { key: 'compact-table', role: 'table', split: 'table-rows', content: { kind: 'table', table: {
+          columns: [{ key: 'cohort', alignment: 'start' }, { key: 'estimate', alignment: 'end' }],
+          headerRows: 1,
+          rows: [['Cohort', 'Estimate'], ['Control', '0.42']].map((values, row) => ({
+            key: `row${row}`, cells: values.map((value, column) => ({ key: `cell${row}-${column}`, content: { runs: [{ text: value }] } })),
+          })),
+        } } }
+        const accepted = await deck.replace({ template, spec: { key: 'compact-table-deck', layout: { presentation },
+          slides: [{ key: 'compact-table-slide', kind: 'content', nodes: [text('heading', 'title', 'Consistent block spacing'), table,
+            text('after-table', 'prose', 'Interpret these values with their uncertainty.')] }] } })
+        if (!accepted.ok || accepted.value.failedSlides.length) throw new Error(JSON.stringify(accepted.diagnostics))
+        try { results.push({ kind: 'table', presentation, pages: await paint(accepted.value) }) }
+        finally { await accepted.value.dispose() }
+      }
       for (const custom of [false, true]) {
         for (const [width, height] of [[400, 100], [160, 90], [100, 100], [75, 100], [100, 400]]) {
           const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height
@@ -144,6 +159,14 @@ export async function checkProseGutterBrowserApi(browserPage) {
     for (const page of fact.pages) {
       assert.deepEqual(page.collisions, [], `actual painted glyph collisions: ${JSON.stringify(fact)}`)
       assert.deepEqual(page.overflow, [], `painted rows exceed planned fragments: ${JSON.stringify(fact)}`)
+    }
+    if (fact.kind === 'table') {
+      assert.equal(fact.pages.length, 1)
+      const cells = fact.pages[0].layouts.filter(item => item.key === 'compact-table')
+      const control = cells.find(item => item.runs.map(run => run.text).join('') === 'Control')
+      assert.ok(control, `complete Control cell: ${JSON.stringify(fact)}`)
+      assert.equal(control.rows.length, 1, `short cell must not spill its final letter onto another row: ${JSON.stringify(fact)}`)
+      continue
     }
     if (fact.kind === 'prose') {
       assert.deepEqual(fact.source, fact.expected, 'all nine paragraphs must paint completely in source order')

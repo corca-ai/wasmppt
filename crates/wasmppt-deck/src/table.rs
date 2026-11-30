@@ -4,6 +4,15 @@ use crate::{Emu, TableColumnAlignment, TableContent};
 pub const TABLE_CELL_PADDING_X: Emu = 114_300;
 pub const TABLE_CELL_PADDING_Y: Emu = 63_500;
 
+/// Generated headers use regular text one point smaller than the table body.
+pub fn table_row_font_size(body_size: u32, header: bool) -> u32 {
+    if header {
+        body_size.saturating_sub(100).max(100)
+    } else {
+        body_size
+    }
+}
+
 /// Stable source-wide weights keep continuation pages on identical column guides.
 pub fn table_column_weights(table: &TableContent) -> Vec<u64> {
     let mut weights = vec![4u64; table.columns.len()];

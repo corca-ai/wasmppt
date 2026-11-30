@@ -394,15 +394,15 @@ fn golden_payloads_are_stable() {
         template_plan_with_unknown_diagnostic()
             .encode(&limits)
             .unwrap(),
-        "fixtures/deck-contracts/template-plan-v5.hex",
-        include_str!("../../../fixtures/deck-contracts/template-plan-v5.hex"),
+        "fixtures/deck-contracts/template-plan-v6.hex",
+        include_str!("../../../fixtures/deck-contracts/template-plan-v6.hex"),
     );
     assert_golden(
         valid_plan(&simple_spec(), &template_plan_with_unknown_diagnostic())
             .encode(&limits)
             .unwrap(),
-        "fixtures/deck-contracts/deck-plan-v5.hex",
-        include_str!("../../../fixtures/deck-contracts/deck-plan-v5.hex"),
+        "fixtures/deck-contracts/deck-plan-v6.hex",
+        include_str!("../../../fixtures/deck-contracts/deck-plan-v6.hex"),
     );
 }
 
@@ -783,6 +783,8 @@ fn template_plan() -> DeckTemplatePlan {
             bleed_frame: None,
             generation_frame: None,
             minimum_font_size: 0,
+            generation_style: Default::default(),
+            list_text_levels: Vec::new(),
             margins: TextMargins::default(),
             text_levels: vec![],
             accepts: vec![SemanticRole::Title, SemanticRole::Prose, SemanticRole::List],
@@ -882,6 +884,7 @@ fn page(
 
 fn fragment(source_node_id: StableId, slice: FragmentSlice, y: Emu) -> PlannedFragment {
     PlannedFragment {
+        table_row_heights: Vec::new(),
         id: PlannedFragment::expected_id(source_node_id, slice),
         source_node_id,
         slice,

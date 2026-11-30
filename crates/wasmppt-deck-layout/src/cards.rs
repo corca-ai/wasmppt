@@ -72,6 +72,7 @@ impl DeckPlanner {
             let mut reserved = 0i64;
             let mut tables_on_page = target.tables_on_page.clone();
             let mut text_fits = true;
+            let mut previous_node = group.units[media_count - 1].node;
             for unit in &group.units[media_count..] {
                 let repeat = repeated_table_header_rows(unit.node, unit.slice, &tables_on_page);
                 if matches!(unit.node.content, SemanticContent::Table(_)) {
@@ -96,10 +97,15 @@ impl DeckPlanner {
                     text_fits = false;
                     break;
                 }
-                reserved = reserved
-                    .saturating_add(measured.height)
-                    .saturating_add(self.policy.gap);
-                tails.push((unit, measured, repeat));
+                let gap = self.block_gap(
+                    target.region,
+                    Some(previous_node),
+                    Some(unit.node),
+                    target.relations,
+                );
+                previous_node = unit.node;
+                reserved = reserved.saturating_add(measured.height).saturating_add(gap);
+                tails.push((unit, measured, repeat, gap));
             }
             let media_frame = EmuRect {
                 height: remaining.height.saturating_sub(reserved),
@@ -154,6 +160,13 @@ impl DeckPlanner {
                         }
                         whitespace =
                             whitespace.saturating_add(contain_whitespace_penalty(placement));
+                        let Some(placement) = contain_aligned(
+                            slot,
+                            *size,
+                            target.region.generation_style.media_alignment,
+                        ) else {
+                            break;
+                        };
                         media.push(placement);
                     }
                     if media.len() == media_count
@@ -178,8 +191,8 @@ impl DeckPlanner {
                         });
                     }
                     let mut cursor = media_frame.y.saturating_add(media_frame.height);
-                    for (unit, measured, repeat) in tails {
-                        cursor = cursor.saturating_add(self.policy.gap);
+                    for (unit, measured, repeat, gap) in tails {
+                        cursor = cursor.saturating_add(gap);
                         let frame = EmuRect {
                             y: cursor,
                             height: measured.height,
@@ -215,7 +228,7 @@ impl DeckPlanner {
                     }));
                 }
             }
-            if !can_shrink_text || body_size <= floor {
+            if self.candidate_body_size.is_some() || !can_shrink_text || body_size <= floor {
                 return Ok(None);
             }
             body_size = body_size
@@ -258,7 +271,12 @@ impl DeckPlanner {
             return Ok(None);
         };
         let tail_target = FitTarget {
-            y: heading.bottom.saturating_add(self.policy.gap),
+            y: heading.bottom.saturating_add(self.block_gap(
+                target.region,
+                prefix.units.last().map(|unit| unit.node),
+                tail.units.first().map(|unit| unit.node),
+                target.relations,
+            )),
             ..*target
         };
         let Some(fitted) = self.fit_group(&tail, &tail_target, measurer)? else {

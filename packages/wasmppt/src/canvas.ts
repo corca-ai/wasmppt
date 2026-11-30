@@ -1109,8 +1109,8 @@ export async function buildRichTextLayout(
           : pointsToCssPixels(paragraph.bulletStyle.fontSize / 100) * 1.2,
       )
       const paragraphBefore = spacingPixels(paragraph.spaceBefore, metricLineHeight) * scale
-      const left = toPixels(paragraph.marginLeft + paragraph.indent)
-      const available = Math.max(0, columnWidth - left)
+      let left = toPixels(paragraph.marginLeft + paragraph.indent)
+      let available = Math.max(0, columnWidth - left)
       const firstRun = paragraph.runs[0]
       let inputs: readonly SceneTextRun[] = paragraph.runs
       if (
@@ -1142,6 +1142,8 @@ export async function buildRichTextLayout(
           fontAlignment: paragraph.fontAlignment ?? 'automatic',
         })
         firstLine = false
+        left = toPixels(paragraph.marginLeft)
+        available = Math.max(0, columnWidth - left)
         lineWidth = 0
         lineHeight = 0
       }

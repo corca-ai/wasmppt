@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use wasmppt_deck::{
     Emu, EmuRect, EmuSize, FragmentSlice, PixelSize, RegionRole, SemanticContent, SemanticNode,
-    SemanticRole, StableId, TableColumnAlignment, TemplateRegion, inspect_media_size,
+    SemanticRole, StableId, TemplateRegion, inspect_media_size,
 };
 use wasmppt_shaper::{ShapeOptions, line_breaks, shape};
 
@@ -36,6 +36,7 @@ pub(crate) struct Measurer<'a> {
     pub(crate) inline_measurer: Option<&'a crate::InlineTextMeasurer<'a>>,
     pub(crate) inline_theme: Option<&'a wasmppt_deck::TemplateTheme>,
     pub(crate) inline_digest: std::cell::RefCell<sha2::Sha256>,
+    inline_advances: std::cell::RefCell<crate::advances::InlineAdvanceCache>,
     fonts: &'a FontCatalog,
     limits: &'a PlannerLimits,
     resources: BTreeMap<StableId, PixelSize>,
@@ -43,6 +44,7 @@ pub(crate) struct Measurer<'a> {
     measurements: usize,
     candidate_assignments: usize,
     caption_font_size: u32,
+    table_font_size: u32,
     cached_advances: usize,
 }
 
@@ -83,6 +85,7 @@ impl<'a> Measurer<'a> {
             inline_measurer: None,
             inline_theme: None,
             inline_digest: std::cell::RefCell::new(sha2::Sha256::default()),
+            inline_advances: std::cell::RefCell::default(),
             fonts,
             limits,
             resources: spec
@@ -94,6 +97,7 @@ impl<'a> Measurer<'a> {
             measurements: 0,
             candidate_assignments: 0,
             caption_font_size: spec.layout.presentation.typography().3,
+            table_font_size: spec.layout.presentation.typography().1,
             cached_advances: 0,
         }
     }
@@ -110,7 +114,7 @@ impl<'a> Measurer<'a> {
     }
 
     /// Only authored caption roles in generation-opted regions use caption typography.
-    /// Ordinary prose, emphasized text, list blocks and table cells keep their body type.
+    /// Ordinary text and lists share body type; table type is capped at its role target.
     pub(crate) fn font_size_for_role(
         &self,
         node: &SemanticNode,
@@ -118,7 +122,17 @@ impl<'a> Measurer<'a> {
         body_size: u32,
     ) -> u32 {
         if node.role == SemanticRole::Caption && region.generation_frame.is_some() {
-            self.caption_font_size
+            region
+                .generation_style
+                .caption_font_size
+                .unwrap_or(self.caption_font_size)
+        } else if node.role == SemanticRole::Table && region.generation_frame.is_some() {
+            body_size.min(
+                region
+                    .generation_style
+                    .table_font_size
+                    .unwrap_or(self.table_font_size),
+            )
         } else {
             body_size
         }
@@ -131,7 +145,17 @@ impl<'a> Measurer<'a> {
         policy_floor: u32,
     ) -> u32 {
         if node.role == SemanticRole::Caption && region.generation_frame.is_some() {
-            self.caption_font_size
+            region
+                .generation_style
+                .caption_font_size
+                .unwrap_or(self.caption_font_size)
+        } else if node.role == SemanticRole::Table && region.generation_frame.is_some() {
+            region.minimum_font_size.max(policy_floor).min(
+                region
+                    .generation_style
+                    .table_font_size
+                    .unwrap_or(self.table_font_size),
+            )
         } else {
             region.minimum_font_size.max(policy_floor)
         }
@@ -215,7 +239,14 @@ impl<'a> Measurer<'a> {
         let font_risk = ((missing_requested_font || exact.is_none())
             && (!text.is_empty() || table_has_text))
             || (self.fonts.font(wasmppt_deck::CODE_TYPEFACE).is_none() && uses_code(node));
-        let line_height = font_size_to_emu(font_size).saturating_mul(6) / 5;
+        let line_height =
+            (font_size_to_emu(font_size).saturating_mul(6) / 5).saturating_mul(i64::from(
+                region
+                    .text_levels
+                    .first()
+                    .and_then(|style| style.line_spacing_percent)
+                    .unwrap_or(100_000),
+            )) / 100_000;
         let paragraph_width = |level| {
             let (margin, indent) =
                 wasmppt_deck::paragraph_indentation(region.text_levels.first(), level, false);
@@ -228,9 +259,12 @@ impl<'a> Measurer<'a> {
                                slice: FragmentSlice,
                                level: u8,
                                prefix: Option<&str>| {
-            let (margin, indent) =
-                wasmppt_deck::paragraph_indentation(region.text_levels.first(), level, false);
-            let width = if prefix.is_some() {
+            let (margin, indent) = if matches!(node.content, SemanticContent::List(_)) {
+                wasmppt_deck::list_paragraph_indentation(region, level, prefix.is_some())
+            } else {
+                wasmppt_deck::paragraph_indentation(region.text_levels.first(), level, false)
+            };
+            let width = if matches!(node.content, SemanticContent::List(_)) || prefix.is_some() {
                 usable_width
                     .saturating_sub(margin.saturating_add(indent))
                     .max(1)
@@ -309,29 +343,67 @@ impl<'a> Measurer<'a> {
         } else {
             paragraph_lines(node, slice, 0, None)
         };
-        let text_height = line_height.saturating_mul(i64::from(lines));
+        let spacing = if let SemanticContent::List(list) = &node.content {
+            let (start, end) = match slice {
+                FragmentSlice::ListItems { start, end } => (start as usize, end as usize),
+                _ => (0, list.items.len()),
+            };
+            let items = list.items.get(start..end).unwrap_or(&[]);
+            list_item_spacing(items, region, 0)
+                .saturating_sub(last_list_item_spacing(items, region, 0))
+        } else {
+            0
+        };
+        let text_height = line_height
+            .saturating_mul(i64::from(lines))
+            .saturating_add(spacing);
         let block_height = line_height.saturating_mul(i64::from(blocks));
-        let width = measure_width_demand(
-            node,
-            slice,
-            (exact, code_font),
-            font_size,
-            line_height,
-            aspect,
-        );
+        let width = if let SemanticContent::Table(table) = &node.content {
+            if self.inline_measurer.is_some() {
+                let cell_region = table_text_region(region);
+                table_width_demand_by(table, line_height, &|text, header| {
+                    let (font_size, line_height) =
+                        table_type_metrics(font_size, line_height, header);
+                    width_demand(&text.plain_text(), line_height, &|range| {
+                        self.inline_rich_advance(text, range, &cell_region, font_size)
+                    })
+                })
+            } else {
+                measure_width_demand(
+                    node,
+                    slice,
+                    (exact, code_font),
+                    font_size,
+                    line_height,
+                    aspect,
+                )
+            }
+        } else {
+            measure_width_demand(
+                node,
+                slice,
+                (exact, code_font),
+                font_size,
+                line_height,
+                aspect,
+            )
+        };
         let table_height = match &node.content {
             SemanticContent::Table(table) => {
                 let column_widths =
                     table_column_widths(table, slice, exact, usable_width, font_size, line_height);
-                measure_table_rows(
-                    table,
-                    slice,
-                    repeat_table_header_rows,
-                    exact,
-                    &column_widths,
-                    font_size,
-                    line_height,
-                )
+                measure_table_rows(table, slice, repeat_table_header_rows, &|row, header| {
+                    let (font_size, line_height) =
+                        table_type_metrics(font_size, line_height, header);
+                    self.table_row_height(
+                        row,
+                        exact,
+                        &column_widths,
+                        region,
+                        font_size,
+                        line_height,
+                    )
+                })
             }
             _ => line_height
                 .saturating_mul(2)
@@ -380,6 +452,100 @@ impl<'a> Measurer<'a> {
         };
         self.cache.entry(key).or_default().dimensions = Some(measured);
         Ok(measured)
+    }
+
+    pub(crate) fn table_row_heights(
+        &mut self,
+        node: &SemanticNode,
+        slice: FragmentSlice,
+        region: &TemplateRegion,
+        frame: EmuRect,
+        font_size: u32,
+        repeated: u32,
+    ) -> Result<Vec<Emu>, MeasureError> {
+        if self.measurements == self.limits.max_measurements {
+            return Err(MeasureError::WorkLimit);
+        }
+        self.measurements += 1;
+        let SemanticContent::Table(table) = &node.content else {
+            return Ok(Vec::new());
+        };
+        let exact = region
+            .text_levels
+            .first()
+            .and_then(|level| level.latin_typeface.as_deref())
+            .and_then(|family| self.fonts.font(family))
+            .or_else(|| {
+                self.fonts
+                    .default_family
+                    .as_deref()
+                    .and_then(|family| self.fonts.font(family))
+            });
+        let line_height = text_line_height(font_size).saturating_mul(i64::from(
+            region
+                .text_levels
+                .first()
+                .and_then(|level| level.line_spacing_percent)
+                .unwrap_or(100_000),
+        )) / 100_000;
+        let width = frame
+            .width
+            .saturating_sub(region.margins.left)
+            .saturating_sub(region.margins.right)
+            .max(1);
+        let columns = table_column_widths(table, slice, exact, width, font_size, line_height);
+        let mut heights = visible_table_rows(table, slice, repeated)
+            .map(|(row, header)| {
+                let (font_size, line_height) = table_type_metrics(font_size, line_height, header);
+                self.table_row_height(row, exact, &columns, region, font_size, line_height)
+            })
+            .collect::<Vec<_>>();
+        if let Some(first) = heights.first_mut() {
+            *first = first.saturating_add(region.margins.top);
+        }
+        if let Some(last) = heights.last_mut() {
+            *last = last.saturating_add(region.margins.bottom);
+        }
+        Ok(heights)
+    }
+
+    fn table_row_height(
+        &self,
+        row: &wasmppt_deck::TableRow,
+        exact: Option<&crate::FontFace>,
+        columns: &[Emu],
+        region: &TemplateRegion,
+        font_size: u32,
+        line_height: Emu,
+    ) -> Emu {
+        if self.inline_measurer.is_none() {
+            return measured_table_row_height(row, exact, columns, font_size, line_height);
+        }
+        let cell_region = table_text_region(region);
+        let lines = row
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| {
+                let width = columns
+                    .get(index)
+                    .copied()
+                    .unwrap_or(1)
+                    .saturating_sub(2 * wasmppt_deck::TABLE_CELL_PADDING_X)
+                    .max(1);
+                wrapped_rich_lines(
+                    &cell.content,
+                    FragmentSlice::Whole,
+                    width,
+                    None,
+                    &|text, range| self.inline_rich_advance(text, range, &cell_region, font_size),
+                )
+            })
+            .max()
+            .unwrap_or(1);
+        line_height
+            .saturating_mul(i64::from(lines))
+            .saturating_add(2 * wasmppt_deck::TABLE_CELL_PADDING_Y)
     }
 
     pub(crate) fn inline_text_width(
@@ -491,22 +657,24 @@ impl<'a> Measurer<'a> {
                 } else {
                     style.and_then(|level| level.latin_typeface.as_deref())
                 };
-                let measured = self
-                    .inline_measurer
-                    .and_then(|measure| {
-                        measure(
-                            segment,
-                            crate::InlineTextStyle {
-                                font_size: size,
-                                typeface: self.inline_typeface(family),
-                                bold: run.marks.bold
-                                    || style.and_then(|level| level.bold).unwrap_or(false),
-                                italic: run.marks.italic
-                                    || style.and_then(|level| level.italic).unwrap_or(false),
-                            },
-                        )
-                    })
-                    .filter(|width| *width >= 0 && *width <= i64::from(i32::MAX));
+                let style = crate::InlineTextStyle {
+                    font_size: size,
+                    typeface: self.inline_typeface(family),
+                    bold: run.marks.bold || style.and_then(|level| level.bold).unwrap_or(false),
+                    italic: run.marks.italic
+                        || style.and_then(|level| level.italic).unwrap_or(false),
+                };
+                let cached = self.inline_advances.borrow().get(segment, style);
+                let measured = cached.or_else(|| {
+                    let width = self
+                        .inline_measurer
+                        .and_then(|measure| measure(segment, style))
+                        .filter(|width| *width >= 0 && *width <= i64::from(i32::MAX))?;
+                    self.inline_advances
+                        .borrow_mut()
+                        .insert(segment, style, width);
+                    Some(width)
+                });
                 let width = measured.unwrap_or_else(|| {
                     if code {
                         code_advance(segment, code_font, size)
@@ -590,58 +758,96 @@ impl<'a> Measurer<'a> {
     }
 }
 
-fn measure_table_rows(
-    table: &wasmppt_deck::TableContent,
-    slice: FragmentSlice,
-    repeat_header_rows: u32,
+// Composition intentionally clears template bold on generated table cells.
+fn table_text_region(region: &TemplateRegion) -> TemplateRegion {
+    let mut cell = region.clone();
+    if let Some(level) = cell.text_levels.first_mut() {
+        level.bold = Some(false);
+    }
+    cell
+}
+
+fn measured_table_row_height(
+    row: &wasmppt_deck::TableRow,
     font: Option<&crate::FontFace>,
     column_widths: &[Emu],
     font_size: u32,
     line_height: Emu,
 ) -> Emu {
-    let (start, end) = match slice {
-        FragmentSlice::Whole => (0, table.rows.len() as u32),
-        FragmentSlice::TableRows { start, end } => (start, end),
-        _ => return 0,
-    };
-    let row_height = |row: &wasmppt_deck::TableRow| {
-        let lines = row
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| {
-                let text = cell.content.plain_text();
-                let column_width = column_widths.get(index).copied().unwrap_or(1).max(1);
-                font.and_then(|face| {
-                    shaped_lines(
-                        face.bytes.as_ref(),
-                        face.face_index,
-                        &text,
-                        column_width,
-                        font_size,
-                    )
-                })
-                .unwrap_or_else(|| approximate_lines(&text, column_width, font_size))
+    let lines = row
+        .cells
+        .iter()
+        .enumerate()
+        .map(|(index, cell)| {
+            let text = cell.content.plain_text();
+            let column_width = column_widths
+                .get(index)
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(2 * wasmppt_deck::TABLE_CELL_PADDING_X)
+                .max(1);
+            font.and_then(|face| {
+                shaped_lines(
+                    face.bytes.as_ref(),
+                    face.face_index,
+                    &text,
+                    column_width,
+                    font_size,
+                )
             })
-            .max()
-            .unwrap_or(1);
-        line_height.saturating_mul(i64::from(lines.saturating_add(1)))
+            .unwrap_or_else(|| approximate_lines(&text, column_width, font_size))
+        })
+        .max()
+        .unwrap_or(1);
+    // One measured line per wrapped line, plus the cell's 5 pt top/bottom
+    // padding. Reserving an extra whole line made short table rows too loose.
+    line_height
+        .saturating_mul(i64::from(lines))
+        .saturating_add(2 * wasmppt_deck::TABLE_CELL_PADDING_Y)
+}
+
+fn visible_table_rows(
+    table: &wasmppt_deck::TableContent,
+    slice: FragmentSlice,
+    repeated: u32,
+) -> impl Iterator<Item = (&wasmppt_deck::TableRow, bool)> {
+    let (start, end) = match slice {
+        FragmentSlice::Whole => (0, table.rows.len()),
+        FragmentSlice::TableRows { start, end } => (start as usize, end as usize),
+        _ => (0, 0),
     };
-    let repeated = table
-        .rows
-        .get(..repeat_header_rows.min(table.header_rows) as usize)
-        .unwrap_or(&[])
-        .iter()
-        .map(&row_height)
-        .fold(0, Emu::saturating_add);
-    let body = table
-        .rows
-        .get(start as usize..end as usize)
-        .unwrap_or(&[])
-        .iter()
-        .map(row_height)
-        .fold(0, Emu::saturating_add);
-    repeated.saturating_add(body)
+    let body = if start <= end && end <= table.rows.len() {
+        start..end
+    } else {
+        0..0
+    };
+    (0..(repeated.min(table.header_rows) as usize).min(table.rows.len()))
+        .chain(body)
+        .filter_map(|index| {
+            table
+                .rows
+                .get(index)
+                .map(|row| (row, index < table.header_rows as usize))
+        })
+}
+
+fn table_type_metrics(body_size: u32, body_line_height: Emu, header: bool) -> (u32, Emu) {
+    let size = wasmppt_deck::table_row_font_size(body_size, header);
+    (
+        size,
+        body_line_height.saturating_mul(i64::from(size)) / i64::from(body_size.max(1)),
+    )
+}
+
+fn measure_table_rows(
+    table: &wasmppt_deck::TableContent,
+    slice: FragmentSlice,
+    repeated: u32,
+    row_height: &dyn Fn(&wasmppt_deck::TableRow, bool) -> Emu,
+) -> Emu {
+    visible_table_rows(table, slice, repeated)
+        .map(|(row, header)| row_height(row, header))
+        .fold(0, Emu::saturating_add)
 }
 
 fn measure_width_demand(
@@ -725,115 +931,72 @@ pub(crate) fn text_line_height(font_size: u32) -> Emu {
 
 fn table_width_demand(
     table: &wasmppt_deck::TableContent,
-    slice: FragmentSlice,
+    _slice: FragmentSlice,
     font: Option<&crate::FontFace>,
     font_size: u32,
     line_height: Emu,
 ) -> WidthDemand {
-    let rows = table_profile_rows(table, slice);
+    table_width_demand_by(table, line_height, &|text, header| {
+        let (font_size, line_height) = table_type_metrics(font_size, line_height, header);
+        text_width_demand(&text.plain_text(), font, font_size, line_height)
+    })
+}
+
+fn table_width_demand_by(
+    table: &wasmppt_deck::TableContent,
+    line_height: Emu,
+    measure: &dyn Fn(&wasmppt_deck::RichText, bool) -> WidthDemand,
+) -> WidthDemand {
     let mut minimums = vec![line_height.saturating_mul(2); table.columns.len()];
     let mut preferred = minimums.clone();
-    for row in rows {
+    for (row_index, row) in table.rows.iter().enumerate() {
         for (index, cell) in row.cells.iter().enumerate() {
-            let Some(column) = table.columns.get(index) else {
+            if index >= minimums.len() {
                 continue;
-            };
-            let text = cell.content.plain_text();
-            let demand = text_width_demand(&text, font, font_size, line_height);
-            let (min_numerator, preferred_numerator) = match column.alignment {
-                TableColumnAlignment::Start => (10, 10),
-                TableColumnAlignment::Center => (11, 11),
-                TableColumnAlignment::End => (10, 11),
-            };
-            minimums[index] = minimums[index].max(demand.min.saturating_mul(min_numerator) / 10);
-            preferred[index] =
-                preferred[index].max(demand.preferred.saturating_mul(preferred_numerator) / 10);
+            }
+            let demand = measure(&cell.content, row_index < table.header_rows as usize);
+            minimums[index] = minimums[index].max(demand.min);
+            preferred[index] = preferred[index].max(demand.preferred);
         }
     }
+    let weights = wasmppt_deck::table_column_weights(table);
+    let weight_sum = weights.iter().copied().sum::<u64>();
+    // Invert the actual column allocation so each column gets its measured text
+    // demand plus padding. A sum alone can starve a narrow weighted column.
+    let required = |demands: &[Emu]| -> Emu {
+        demands
+            .iter()
+            .zip(&weights)
+            .map(|(demand, weight)| {
+                let padded = demand
+                    .saturating_add(2 * wasmppt_deck::TABLE_CELL_PADDING_X)
+                    .max(1);
+                let numerator = (padded - 1) as u128 * u128::from(weight_sum);
+                i64::try_from(numerator.div_ceil(u128::from((*weight).max(1))))
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(weights.len() as i64)
+            })
+            .max()
+            .unwrap_or(1)
+    };
+    let preferred = required(&preferred);
     WidthDemand {
-        min: minimums.into_iter().fold(0, Emu::saturating_add),
-        preferred: preferred.iter().copied().fold(0, Emu::saturating_add),
-        max: preferred
-            .into_iter()
-            .map(|width| width.saturating_mul(2))
-            .fold(0, Emu::saturating_add),
+        min: required(&minimums),
+        preferred,
+        max: preferred.saturating_mul(2),
     }
 }
 
 fn table_column_widths(
     table: &wasmppt_deck::TableContent,
-    slice: FragmentSlice,
-    font: Option<&crate::FontFace>,
+    _slice: FragmentSlice,
+    _font: Option<&crate::FontFace>,
     available: Emu,
-    font_size: u32,
-    line_height: Emu,
+    _font_size: u32,
+    _line_height: Emu,
 ) -> Vec<Emu> {
-    let rows = table_profile_rows(table, slice);
-    let mut weights = vec![line_height.saturating_mul(2); table.columns.len()];
-    for row in rows {
-        for (index, cell) in row.cells.iter().enumerate() {
-            let Some(column) = table.columns.get(index) else {
-                continue;
-            };
-            let demand =
-                text_width_demand(&cell.content.plain_text(), font, font_size, line_height);
-            let alignment_weight = match column.alignment {
-                TableColumnAlignment::Start => 10,
-                TableColumnAlignment::Center => 11,
-                TableColumnAlignment::End => 12,
-            };
-            weights[index] =
-                weights[index].max(demand.preferred.saturating_mul(alignment_weight) / 10);
-        }
-    }
-    proportional_widths(&weights, available)
-}
-
-fn table_rows(
-    table: &wasmppt_deck::TableContent,
-    slice: FragmentSlice,
-) -> &[wasmppt_deck::TableRow] {
-    let (start, end) = match slice {
-        FragmentSlice::Whole => (0, table.rows.len()),
-        FragmentSlice::TableRows { start, end } => (start as usize, end as usize),
-        _ => return &[],
-    };
-    table.rows.get(start..end).unwrap_or(&[])
-}
-
-fn table_profile_rows(
-    table: &wasmppt_deck::TableContent,
-    slice: FragmentSlice,
-) -> Vec<&wasmppt_deck::TableRow> {
-    let header_end = usize::try_from(table.header_rows)
-        .unwrap_or(usize::MAX)
-        .min(table.rows.len());
-    table.rows[..header_end]
-        .iter()
-        .chain(table_rows(table, slice))
-        .collect()
-}
-
-fn proportional_widths(weights: &[Emu], available: Emu) -> Vec<Emu> {
-    if weights.is_empty() {
-        return Vec::new();
-    }
-    let total = weights.iter().copied().fold(0, Emu::saturating_add).max(1);
-    let mut used = 0;
-    weights
-        .iter()
-        .enumerate()
-        .map(|(index, weight)| {
-            let width = if index + 1 == weights.len() {
-                available.saturating_sub(used)
-            } else {
-                available.saturating_mul(*weight) / total
-            }
-            .max(1);
-            used = used.saturating_add(width);
-            width
-        })
-        .collect()
+    wasmppt_deck::table_column_widths(table, available)
+        .unwrap_or_else(|| vec![1; table.columns.len()])
 }
 
 fn text_width_demand(
@@ -1001,6 +1164,41 @@ fn list_width_demand(
     demand
 }
 
+fn last_list_item_spacing(
+    items: &[wasmppt_deck::ListItem],
+    region: &TemplateRegion,
+    level: u8,
+) -> Emu {
+    let Some(last) = items.last() else {
+        return 0;
+    };
+    if let Some(child) = last
+        .children
+        .iter()
+        .rev()
+        .find(|list| !list.items.is_empty())
+    {
+        last_list_item_spacing(&child.items, region, level.saturating_add(1))
+    } else {
+        font_size_to_emu(wasmppt_deck::list_item_space_after(region, level))
+    }
+}
+
+fn list_item_spacing(items: &[wasmppt_deck::ListItem], region: &TemplateRegion, level: u8) -> Emu {
+    let spacing = font_size_to_emu(wasmppt_deck::list_item_space_after(region, level));
+    items.iter().fold(0i64, |total, item| {
+        item.children
+            .iter()
+            .fold(total.saturating_add(spacing), |total, child| {
+                total.saturating_add(list_item_spacing(
+                    &child.items,
+                    region,
+                    level.saturating_add(1),
+                ))
+            })
+    })
+}
+
 fn list_lines(
     items: &[wasmppt_deck::ListItem],
     level: u8,
@@ -1106,10 +1304,24 @@ fn wrapped_lines(
     width: Emu,
     measure: &dyn Fn(std::ops::Range<usize>) -> Option<Emu>,
 ) -> Option<u32> {
-    let width = width.max(1);
+    wrapped_lines_with_continuation(text, width, width, measure)
+}
+
+fn wrapped_lines_with_continuation(
+    text: &str,
+    first_width: Emu,
+    continuation_width: Emu,
+    measure: &dyn Fn(std::ops::Range<usize>) -> Option<Emu>,
+) -> Option<u32> {
     let mut lines = 0u32;
     let mut line_start = 0usize;
     for line in text.split_terminator('\n') {
+        let mut width = if lines == 0 {
+            first_width
+        } else {
+            continuation_width
+        }
+        .max(1);
         let mut count = 1u32;
         let mut advance = 0i64;
         let mut start = 0usize;
@@ -1133,6 +1345,7 @@ fn wrapped_lines(
             let token_width = measure(token_start..token_start + word.len())?;
             if advance > 0 && advance.saturating_add(token_width) > width {
                 count = count.saturating_add(1);
+                width = continuation_width.max(1);
                 advance = 0;
             }
             if token_width <= width {
@@ -1143,6 +1356,7 @@ fn wrapped_lines(
                         measure(token_start + offset..token_start + offset + character.len_utf8())?;
                     if advance > 0 && advance.saturating_add(character_width) > width {
                         count = count.saturating_add(1);
+                        width = continuation_width.max(1);
                         advance = 0;
                     }
                     advance = advance.saturating_add(character_width);
@@ -1327,7 +1541,10 @@ fn wrapped_rich_lines(
         _ => (0, plain.len()),
     };
     let selected = plain.get(start..end).unwrap_or("");
-    wrapped_lines(selected, width, &|range| {
+    let continuation_width = width
+        .saturating_sub(prefix.map_or(0, |(_, minimum)| minimum))
+        .max(1);
+    wrapped_lines_with_continuation(selected, width, continuation_width, &|range| {
         Some(
             advance(text, start + range.start..start + range.end)
                 .saturating_add(if range.start == 0 { extra } else { 0 }),
@@ -1353,7 +1570,7 @@ fn default_font_size(role: SemanticRole) -> u32 {
 mod tests {
     use wasmppt_deck::{
         DeckResource, ListContent, ListItem, ResourceKind, RichText, RichTextRun, SourceRange,
-        TableCell, TableColumn, TableContent, TableRow, TextMarks,
+        TableCell, TableColumn, TableColumnAlignment, TableContent, TableRow, TextMarks,
     };
 
     use super::*;
@@ -1389,6 +1606,136 @@ mod tests {
             bytes: bytes.into(),
             intrinsic_size: hint,
         }
+    }
+
+    #[test]
+    fn headers_and_repeated_headers_measure_at_the_composed_smaller_size() {
+        let mut node = super::super::tests::table_node(4, 2, 1);
+        if let SemanticContent::Table(table) = &mut node.content {
+            table.rows[0].cells[0].content.runs[0].text = "ABCD".into();
+            table.rows[1].cells[0].content.runs[0].text = "E".into();
+        }
+        let spec = super::super::tests::spec(vec![node]);
+        let fonts = crate::FontCatalog::default();
+        let limits = crate::PlannerLimits::default();
+        let template = super::super::tests::template(5_000_000);
+        let region = &template.regions[1];
+        let host = |text: &str, style: crate::InlineTextStyle<'_>| {
+            Some(text.chars().count() as i64 * i64::from(style.font_size) * 100)
+        };
+        let mut measurer = Measurer::new(&fonts, &spec, &limits);
+        measurer.inline_measurer = Some(&host);
+        let node = &spec.logical_slides[0].nodes[0];
+        let narrow = EmuRect {
+            width: 780_000 + 2 * wasmppt_deck::TABLE_CELL_PADDING_X,
+            ..region.frame
+        };
+        let expected = vec![
+            text_line_height(1900) + 2 * wasmppt_deck::TABLE_CELL_PADDING_Y,
+            text_line_height(2000) + 2 * wasmppt_deck::TABLE_CELL_PADDING_Y,
+        ];
+        for (slice, repeated) in [
+            (FragmentSlice::Whole, 0),
+            (FragmentSlice::TableRows { start: 1, end: 2 }, 1),
+        ] {
+            let rows = measurer
+                .table_row_heights(node, slice, region, narrow, 2000, repeated)
+                .unwrap();
+            assert_eq!(rows, expected);
+            let measured = measurer
+                .measure(node, slice, region, narrow, 2000, repeated)
+                .unwrap();
+            assert_eq!(measured.height, rows.iter().sum());
+        }
+    }
+
+    #[test]
+    fn table_width_and_wrapped_rows_use_the_same_host_advances_as_body_text() {
+        let mut node = super::super::tests::table_node(4, 1, 0);
+        if let SemanticContent::Table(table) = &mut node.content {
+            table.rows[0].cells[0].content.runs[0].text = "Control".into();
+        }
+        let spec = super::super::tests::spec(vec![node]);
+        let fonts = crate::FontCatalog::default();
+        let limits = crate::PlannerLimits::default();
+        let template = super::super::tests::template(5_000_000);
+        let region = &template.regions[1];
+        let host = |text: &str, style: crate::InlineTextStyle<'_>| {
+            Some(text.chars().count() as i64 * i64::from(style.font_size) * 127)
+        };
+        let mut measurer = Measurer::new(&fonts, &spec, &limits);
+        measurer.inline_measurer = Some(&host);
+        let node = &spec.logical_slides[0].nodes[0];
+        let measured = measurer
+            .measure(node, FragmentSlice::Whole, region, region.frame, 2000, 0)
+            .unwrap();
+        assert!(
+            measured.width.preferred >= 7 * 2000 * 127 + 2 * wasmppt_deck::TABLE_CELL_PADDING_X
+        );
+        let narrow = EmuRect {
+            width: 1_000_000,
+            ..region.frame
+        };
+        let measured = measurer
+            .measure(node, FragmentSlice::Whole, region, narrow, 2000, 0)
+            .unwrap();
+        assert!(
+            measured.height >= 3 * text_line_height(2000) + 2 * wasmppt_deck::TABLE_CELL_PADDING_Y
+        );
+        let rows = measurer
+            .table_row_heights(node, FragmentSlice::Whole, region, narrow, 2000, 0)
+            .unwrap();
+        assert_eq!(rows.iter().sum::<i64>(), measured.height);
+    }
+
+    #[test]
+    fn overlapping_list_candidates_share_host_advances_within_a_planning_pass() {
+        let mut node = super::super::tests::list_node(4, 31);
+        if let SemanticContent::List(list) = &mut node.content {
+            for item in &mut list.items {
+                if let SemanticContent::Text(text) = &mut item.blocks[0].content {
+                    text.runs[0].text = "Purpose 안녕하세요?".into();
+                }
+            }
+        }
+        let spec = super::super::tests::spec(vec![node]);
+        let fonts = crate::FontCatalog::default();
+        let limits = crate::PlannerLimits::default();
+        let template = super::super::tests::template(5_000_000);
+        let region = &template.regions[1];
+        let calls = std::cell::Cell::new(0usize);
+        let host = |text: &str, style: crate::InlineTextStyle<'_>| {
+            calls.set(calls.get() + 1);
+            Some(text.chars().count() as i64 * i64::from(style.font_size) * 64)
+        };
+        let mut measurer = Measurer::new(&fonts, &spec, &limits);
+        measurer.inline_measurer = Some(&host);
+        for end in 2..=31 {
+            let measured = measurer
+                .measure(
+                    &spec.logical_slides[0].nodes[0],
+                    FragmentSlice::ListItems { start: 0, end },
+                    region,
+                    region.frame,
+                    2000,
+                    0,
+                )
+                .unwrap();
+            assert!(measured.height > 0);
+        }
+        assert!(
+            calls.get() < 64,
+            "repeated candidate text caused {} host measurements",
+            calls.get()
+        );
+    }
+
+    #[test]
+    fn wrapped_list_rows_use_the_hanging_text_width_after_the_marker_row() {
+        let count = wrapped_lines_with_continuation("• alpha beta gamma", 10, 6, &|range| {
+            Some("• alpha beta gamma"[range].chars().count() as i64)
+        });
+        assert_eq!(count, Some(3));
     }
 
     #[test]
@@ -1455,6 +1802,8 @@ mod tests {
             bleed_frame: None,
             generation_frame: Some(frame),
             minimum_font_size: 1_800,
+            generation_style: Default::default(),
+            list_text_levels: Vec::new(),
             margins: TextMargins::default(),
             text_levels: vec![TemplateTextLevel {
                 font_size: Some(2_000),
@@ -1726,7 +2075,10 @@ mod tests {
             300_000,
         );
         assert!(start.preferred > start.min);
-        assert!(end.preferred > start.preferred);
+        assert_eq!(
+            end.preferred, start.preferred,
+            "single-column alignment does not require extra width"
+        );
     }
 
     #[test]

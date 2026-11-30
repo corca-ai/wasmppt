@@ -1892,6 +1892,7 @@ fn parse_table_cell_borders(
             "lnB" => &mut borders.bottom,
             _ => continue,
         };
+        borders.explicit = true;
         let border_end = element_end(document, index)
             .unwrap_or(index)
             .min(properties_end);

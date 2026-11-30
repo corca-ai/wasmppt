@@ -485,6 +485,7 @@ fn lower_table(list: &mut DisplayList, transform: Transform, table: &ResolvedTab
                 transform: cell_transform,
                 color: cell.fill,
             });
+            // Authored noFill is an explicit border decision, not missing styling.
             if cell.borders == wasmppt_layout::TableCellBorders::default() {
                 list.commands.push(DisplayCommand::StrokePreset {
                     geometry: PresetGeometry::Rect,

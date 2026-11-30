@@ -6,6 +6,7 @@
 //! encodings for native, Wasm, browser Worker, and workerd boundaries.
 
 mod media;
+mod table;
 mod validate;
 mod wire;
 
@@ -13,6 +14,10 @@ use sha2::{Digest, Sha256};
 use std::{fmt, sync::Arc};
 
 pub use media::{inspect_jpeg_size, inspect_media_size};
+pub use table::{
+    TABLE_CELL_PADDING_X, TABLE_CELL_PADDING_Y, table_column_weights, table_column_widths,
+    table_row_font_size,
+};
 pub use validate::{validate_deck_plan, validate_deck_spec};
 pub use wire::{WireError, WireErrorKind};
 
@@ -494,7 +499,7 @@ pub struct DeckTemplatePlan {
 }
 
 impl DeckTemplatePlan {
-    pub const SCHEMA_VERSION: u32 = 5;
+    pub const SCHEMA_VERSION: u32 = 6;
 
     pub fn encode(&self, limits: &DeckLimits) -> Result<Vec<u8>, WireError> {
         wire::encode_template_plan(self, limits)
@@ -562,10 +567,38 @@ pub struct TemplateRegion {
     pub generation_frame: Option<EmuRect>,
     /// Minimum generated type size in hundredths of a point; zero uses planner policy.
     pub minimum_font_size: u32,
+    /// Optional POTX-owned semantic spacing and alignment.
+    pub generation_style: GenerationStyle,
     pub margins: TextMargins,
     pub text_levels: Vec<TemplateTextLevel>,
+    /// Authored DrawingML list styles, independent of ordinary paragraph overrides.
+    pub list_text_levels: Vec<TemplateTextLevel>,
     pub accepts: Vec<SemanticRole>,
     pub required: bool,
+}
+
+/// Optional visual rules carried by the POTX generation-region extension.
+/// Absence preserves the legacy planner defaults for existing custom templates.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GenerationStyle {
+    pub media_alignment: Option<HorizontalAlignment>,
+    pub math_alignment: Option<HorizontalAlignment>,
+    pub column_gap: Option<Emu>,
+    pub math_gap: Option<Emu>,
+    pub block_gap: Option<Emu>,
+    pub caption_gap: Option<Emu>,
+    pub body_font_size: Option<u32>,
+    pub table_font_size: Option<u32>,
+    pub caption_font_size: Option<u32>,
+    /// Minimum text lane width as a percentage of the complete body frame.
+    pub min_text_width_percent: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HorizontalAlignment {
+    Start,
+    Center,
+    End,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -598,6 +631,10 @@ pub struct TemplateTextLevel {
     pub italic: Option<bool>,
     pub margin_left: Option<Emu>,
     pub indent: Option<Emu>,
+    /// DrawingML line spacing in thousandths of a percent (100000 is single).
+    pub line_spacing_percent: Option<u32>,
+    /// DrawingML space after a paragraph, in hundredths of a point.
+    pub space_after_points: Option<u32>,
 }
 
 /// Typeface used for authored code in editable paragraphs.
@@ -620,6 +657,30 @@ pub fn paragraph_indentation(
             .unwrap_or(342_900 + i64::from(level) * 342_900),
         style.and_then(|style| style.indent).unwrap_or(-285_750),
     )
+}
+
+/// Indentation for an item paragraph, including unmarked continuation blocks.
+#[must_use]
+pub fn list_paragraph_indentation(region: &TemplateRegion, level: u8, marker: bool) -> (Emu, Emu) {
+    let style = region
+        .list_text_levels
+        .iter()
+        .find(|style| style.level == level.min(8))
+        .or_else(|| region.text_levels.first());
+    let (margin, indent) = paragraph_indentation(style, level, false);
+    (margin, if marker { indent } else { 0 })
+}
+
+/// Standard list paragraph spacing, kept separate from intra-item line spacing.
+#[must_use]
+pub fn list_item_space_after(region: &TemplateRegion, level: u8) -> u32 {
+    region
+        .list_text_levels
+        .iter()
+        .find(|style| style.level == level.min(8))
+        .or_else(|| region.text_levels.first())
+        .and_then(|style| style.space_after_points)
+        .unwrap_or(0)
 }
 
 /// Logical code paragraphs: a terminal newline ends a line; empty code owns one empty line.
@@ -684,7 +745,7 @@ pub struct DeckPlan {
 }
 
 impl DeckPlan {
-    pub const SCHEMA_VERSION: u32 = 5;
+    pub const SCHEMA_VERSION: u32 = 6;
 
     pub fn encode(&self, limits: &DeckLimits) -> Result<Vec<u8>, WireError> {
         wire::encode_plan(self, limits)
@@ -809,6 +870,8 @@ pub struct PlannedFragment {
     pub media: Option<MediaPlacement>,
     /// Header rows repeated before this table continuation fragment.
     pub repeat_table_header_rows: u32,
+    /// Accepted row heights, including repeated headers. Empty for non-table/legacy plans.
+    pub table_row_heights: Vec<Emu>,
 }
 
 impl PlannedFragment {

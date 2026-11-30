@@ -584,8 +584,21 @@ impl<'a> Writer<'a> {
             self.rect(frame)?;
         }
         self.u32(region.minimum_font_size)?;
+        self.optional_alignment(region.generation_style.media_alignment)?;
+        self.optional_alignment(region.generation_style.math_alignment)?;
+        self.optional_i64(region.generation_style.column_gap)?;
+        self.optional_i64(region.generation_style.math_gap)?;
+        self.optional_i64(region.generation_style.block_gap)?;
+        self.optional_i64(region.generation_style.caption_gap)?;
+        self.optional_u32(region.generation_style.body_font_size)?;
+        self.optional_u32(region.generation_style.table_font_size)?;
+        self.optional_u32(region.generation_style.caption_font_size)?;
+        self.optional_u32(region.generation_style.min_text_width_percent)?;
         self.text_margins(region.margins)?;
         self.vec(&region.text_levels, |writer, level| {
+            writer.template_text_level(level)
+        })?;
+        self.vec(&region.list_text_levels, |writer, level| {
             writer.template_text_level(level)
         })?;
         self.vec(&region.accepts, |writer, role| writer.u16(role.code()))?;
@@ -643,7 +656,9 @@ impl<'a> Writer<'a> {
         self.optional_bool(level.bold)?;
         self.optional_bool(level.italic)?;
         self.optional_i64(level.margin_left)?;
-        self.optional_i64(level.indent)
+        self.optional_i64(level.indent)?;
+        self.optional_u32(level.line_spacing_percent)?;
+        self.optional_u32(level.space_after_points)
     }
 
     fn template_asset(&mut self, asset: &TemplateAsset) -> Result<(), WireError> {
@@ -658,6 +673,15 @@ impl<'a> Writer<'a> {
         }
         self.u32(asset.z_order)?;
         self.vec(&asset.related_parts, |writer, part| writer.string(part))
+    }
+
+    fn optional_alignment(&mut self, value: Option<HorizontalAlignment>) -> Result<(), WireError> {
+        self.byte(match value {
+            None => 0,
+            Some(HorizontalAlignment::Start) => 1,
+            Some(HorizontalAlignment::Center) => 2,
+            Some(HorizontalAlignment::End) => 3,
+        })
     }
 
     fn optional_u32(&mut self, value: Option<u32>) -> Result<(), WireError> {
@@ -754,7 +778,10 @@ impl<'a> Writer<'a> {
                     writer.u32(crop.bottom)?;
                 }
             }
-            writer.u32(fragment.repeat_table_header_rows)
+            writer.u32(fragment.repeat_table_header_rows)?;
+            writer.vec(&fragment.table_row_heights, |writer, height| {
+                writer.i64(*height)
+            })
         })
     }
 
@@ -1212,8 +1239,21 @@ impl<'a> Reader<'a> {
                 None
             },
             minimum_font_size: self.u32()?,
+            generation_style: GenerationStyle {
+                media_alignment: self.optional_alignment()?,
+                math_alignment: self.optional_alignment()?,
+                column_gap: self.optional_i64()?,
+                math_gap: self.optional_i64()?,
+                block_gap: self.optional_i64()?,
+                caption_gap: self.optional_i64()?,
+                body_font_size: self.optional_u32()?,
+                table_font_size: self.optional_u32()?,
+                caption_font_size: self.optional_u32()?,
+                min_text_width_percent: self.optional_u32()?,
+            },
             margins: self.text_margins()?,
             text_levels: self.vec("template text levels", Reader::template_text_level)?,
+            list_text_levels: self.vec("template list text levels", Reader::template_text_level)?,
             accepts: self.vec("accepted semantic roles", |reader| {
                 semantic_role(reader.u16()?)
             })?,
@@ -1293,6 +1333,8 @@ impl<'a> Reader<'a> {
             italic: self.optional_bool()?,
             margin_left: self.optional_i64()?,
             indent: self.optional_i64()?,
+            line_spacing_percent: self.optional_u32()?,
+            space_after_points: self.optional_u32()?,
         })
     }
 
@@ -1311,6 +1353,19 @@ impl<'a> Reader<'a> {
             z_order: self.u32()?,
             related_parts: self.vec("template asset relationship parts", Reader::string)?,
         })
+    }
+
+    fn optional_alignment(&mut self) -> Result<Option<HorizontalAlignment>, WireError> {
+        match self.byte()? {
+            0 => Ok(None),
+            1 => Ok(Some(HorizontalAlignment::Start)),
+            2 => Ok(Some(HorizontalAlignment::Center)),
+            3 => Ok(Some(HorizontalAlignment::End)),
+            _ => Err(WireError::new(
+                WireErrorKind::InvalidTag,
+                "invalid horizontal alignment",
+            )),
+        }
     }
 
     fn optional_u32(&mut self) -> Result<Option<u32>, WireError> {
@@ -1420,6 +1475,7 @@ impl<'a> Reader<'a> {
                     None
                 },
                 repeat_table_header_rows: self.u32()?,
+                table_row_heights: self.vec("table row heights", Reader::i64)?,
             });
         }
         Ok(PlannedRegion {

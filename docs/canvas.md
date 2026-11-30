@@ -60,6 +60,11 @@ indentation at paragraph starts and after authored hard breaks. Whitespace intro
 wrap still collapses. Compact formula-adjacent text uses its planned word-space geometry instead. Tests cover an exact supplied-font host, documented
 missing-font fallback, Korean and Latin wrapping, and mixed-order batched measurement.
 
+Paragraph indentation applies only to the first line: its origin is `marL + indent`,
+while wrapped and hard-broken continuation lines start at `marL`. A hanging bullet
+therefore stays on the leading guide and subsequent text rows align with the item body.
+Canvas and DOM/SVG consume this same positioned text plan.
+
 For `a:normAutofit`, the shared rich-text planner reflows at each candidate font scale and uses a
 bounded binary search for the largest scale whose measured width and height fit the text frame.
 Base-font token measurements are reused across candidates, so AutoFit adds layout work without

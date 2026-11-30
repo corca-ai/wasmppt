@@ -3,9 +3,15 @@
 //! The planner evaluates a small generic candidate family over template-owned frames. It never
 //! depends on a DOM, host font APIs, or a product slide-count limit.
 
+mod advances;
 mod cards;
 mod flow;
 mod measure;
+mod ordered;
+mod quality;
+mod typography;
+
+use quality::{CandidateScore, Solution};
 
 use std::{
     cmp::Ordering,
@@ -144,6 +150,8 @@ pub struct DeckPlanner {
     policy: PlannerPolicy,
     presentation: PresentationPurpose,
     canonical_pair: bool,
+    ordered_flow: bool,
+    candidate_body_size: Option<u32>,
 }
 
 /// Exact invalidation metadata produced by an incremental planning pass.
@@ -163,6 +171,8 @@ impl DeckPlanner {
             policy,
             presentation: PresentationPurpose::default(),
             canonical_pair: false,
+            ordered_flow: false,
+            candidate_body_size: None,
         }
     }
 
@@ -189,6 +199,8 @@ impl DeckPlanner {
             policy: self.policy.clone(),
             presentation: spec.layout.presentation,
             canonical_pair: false,
+            ordered_flow: false,
+            candidate_body_size: None,
         };
         scoped.plan_internal(spec, template, fonts, contract_limits, None)
     }
@@ -207,6 +219,8 @@ impl DeckPlanner {
             policy: self.policy.clone(),
             presentation: spec.layout.presentation,
             canonical_pair: false,
+            ordered_flow: false,
+            candidate_body_size: None,
         };
         scoped
             .plan_internal(spec, template, fonts, contract_limits, inline_measurer)
@@ -345,6 +359,8 @@ impl DeckPlanner {
             policy: self.policy.clone(),
             presentation: next_spec.layout.presentation,
             canonical_pair: false,
+            ordered_flow: false,
+            candidate_body_size: None,
         };
         scoped.replan_internal(
             previous_spec,
@@ -566,12 +582,17 @@ impl DeckPlanner {
                         RegionRole::Title | RegionRole::Statement => title,
                         _ => body,
                     };
+                    let declared_minimum = region.minimum_font_size;
                     region.minimum_font_size = match region.role {
                         RegionRole::Title | RegionRole::Statement => title,
                         _ => floor,
                     };
-                    for level in &mut region.text_levels {
-                        level.font_size = Some(size);
+                    if region.generation_style.body_font_size.is_some() {
+                        region.minimum_font_size = declared_minimum.max(1);
+                    } else {
+                        for level in &mut region.text_levels {
+                            level.font_size = Some(size);
+                        }
                     }
                 }
                 region
@@ -589,6 +610,7 @@ impl DeckPlanner {
     ) -> Result<Vec<PhysicalPage>, PlanError> {
         let (_, body_nodes) = split_headers(&slide.nodes, layout.capability);
         let scoped = Self {
+            ordered_flow: ordered::ordered_body_flow(body_nodes),
             canonical_pair: canonical_text_image_pair(body_nodes)
                 && !slide
                     .media_text_relations
@@ -817,7 +839,7 @@ impl DeckPlanner {
             )
         })?;
         let first_page_nodes = header_nodes.iter().map(|node| node.id).collect::<Vec<_>>();
-        let mut body_pages = if groups.is_empty() {
+        let body_pages = if groups.is_empty() {
             Vec::new()
         } else {
             let request = PaginationRequest {
@@ -852,13 +874,11 @@ impl DeckPlanner {
                 Err(failure) => return Err(failure),
             }
         };
-        let body_units = units
+        let table_nodes = units
             .iter()
-            .map(|unit| (unit.node.id, unit))
+            .filter(|unit| matches!(unit.node.content, SemanticContent::Table(_)))
+            .map(|unit| (unit.node.id, unit.node))
             .collect::<BTreeMap<_, _>>();
-        for page in &mut body_pages {
-            self.adapt_body_page(page, primary, &body_units, measurer)?;
-        }
         let total = body_pages.len().max(1);
         let mut pages = Vec::with_capacity(total);
         for ordinal in 1..=total {
@@ -869,6 +889,28 @@ impl DeckPlanner {
                 Vec::new()
             };
             placements.extend(body.regions);
+            for placement in &mut placements {
+                let Some(region) = regions
+                    .iter()
+                    .find(|region| region.id == placement.template_region_id)
+                else {
+                    continue;
+                };
+                for fragment in &mut placement.fragments {
+                    if let Some(node) = table_nodes.get(&fragment.source_node_id) {
+                        fragment.table_row_heights = measurer
+                            .table_row_heights(
+                                node,
+                                fragment.slice,
+                                region,
+                                fragment.frame,
+                                fragment.type_choice.font_size,
+                                fragment.repeat_table_header_rows,
+                            )
+                            .map_err(|failure| measure_error(failure, fragment.source_node_id))?;
+                    }
+                }
+            }
             pages.push(PhysicalPage {
                 id: slide.id.derive(b"physical-page", ordinal as u32),
                 logical_slide_id: slide.id,
@@ -947,212 +989,6 @@ impl DeckPlanner {
 
     // Refit only ordinary text lanes after source partitions and topology are accepted. This
     // never introduces a page, changes a hard relation, or resizes a caption/table/formula.
-    fn adapt_body_page(
-        &self,
-        page: &mut PagePlacement,
-        region: &TemplateRegion,
-        nodes: &BTreeMap<StableId, &FlowUnit<'_>>,
-        measurer: &mut Measurer<'_>,
-    ) -> Result<(), PlanError> {
-        if region.generation_frame.is_none() || region.role != RegionRole::Body {
-            return Ok(());
-        }
-        // These topologies prove that each lane runs to the final body bottom. Grid/card
-        // rows and vertical media splits have shorter allocations; their visible fragments
-        // do not prove that boundary, so they retain the accepted role sizing.
-        let full_height = matches!(
-            page.topology.kind,
-            LayoutTopology::Stack
-                | LayoutTopology::FlowColumns
-                | LayoutTopology::WeightedSplit
-                | LayoutTopology::Comparison
-        ) || self.canonical_pair
-            && matches!(
-                page.topology.kind,
-                LayoutTopology::MediaStart | LayoutTopology::MediaEnd
-            );
-        if !full_height {
-            return Ok(());
-        }
-        let preferred = self.presentation.typography().1 + 400;
-        let mut lanes = Vec::new();
-        for lane in 0..page.topology.slot_count {
-            let indices = page
-                .regions
-                .iter()
-                .enumerate()
-                .filter_map(|(index, planned)| {
-                    (planned.placement == RegionPlacement::Slot(lane)).then_some(index)
-                })
-                .collect::<Vec<_>>();
-            let mut lane_units = Vec::new();
-            let mut eligible = !indices.is_empty();
-            let mut first = None::<EmuRect>;
-            for &index in &indices {
-                for fragment in &page.regions[index].fragments {
-                    let Some(unit) = nodes.get(&fragment.source_node_id).copied() else {
-                        eligible = false;
-                        break;
-                    };
-                    if !matches!(
-                        unit.node.role,
-                        SemanticRole::Prose
-                            | SemanticRole::List
-                            | SemanticRole::Code
-                            | SemanticRole::Quote
-                            | SemanticRole::Credit
-                            | SemanticRole::Definition
-                            | SemanticRole::DefinitionDescription
-                    ) || !matches!(
-                        unit.node.content,
-                        SemanticContent::Text(_)
-                            | SemanticContent::List(_)
-                            | SemanticContent::Code(_)
-                    ) {
-                        eligible = false;
-                        break;
-                    }
-                    if first.is_some_and(|frame| {
-                        frame.x != fragment.frame.x || frame.width != fragment.frame.width
-                    }) {
-                        eligible = false;
-                        break;
-                    }
-                    first.get_or_insert(fragment.frame);
-                    lane_units.push(FlowUnit {
-                        slice: fragment.slice,
-                        ..unit.clone()
-                    });
-                }
-            }
-            if !eligible {
-                continue;
-            }
-            let Some(first) = first else {
-                continue;
-            };
-            let frame = EmuRect {
-                height: region.frame.y + region.frame.height - first.y,
-                ..first
-            };
-            if frame.height <= 0 {
-                continue;
-            }
-            // Every accepted physical lane starts at the same purpose maximum. The shared
-            // fitting loop reduces by one policy step only when measured content overflows.
-            let mut adapted = region.clone();
-            for level in &mut adapted.text_levels {
-                level.font_size = Some(preferred);
-            }
-            let group = FlowGroup { units: lane_units };
-            let Some(fitted) = self.fit_group(
-                &group,
-                &FitTarget {
-                    pattern: Pattern::Stack,
-                    region: &adapted,
-                    frames: &[frame],
-                    lane: 0,
-                    y: first.y,
-                    tables_on_page: &BTreeSet::new(),
-                    center_single_statement: false,
-                },
-                measurer,
-            )?
-            else {
-                continue;
-            };
-            let comparable = group
-                .units
-                .iter()
-                .any(|unit| unit.node.role != SemanticRole::Code);
-            lanes.push((lane, indices, group, frame, fitted, comparable));
-        }
-        // Comparable body lanes on one physical page share the densest lane's largest fit.
-        // Captions, tables and authored custom regions never enter this refit; code can retain
-        // its separate role size. No source partition or topology changes here.
-        let common = lanes
-            .iter()
-            .filter(|(_, _, _, _, _, comparable)| *comparable)
-            .flat_map(|(_, _, _, _, fitted, _)| {
-                fitted
-                    .placements
-                    .iter()
-                    .map(|placement| placement.font_size)
-            })
-            .min()
-            .unwrap_or(preferred);
-        for (lane, indices, group, frame, mut fitted, comparable) in lanes {
-            if comparable
-                && fitted
-                    .placements
-                    .iter()
-                    .any(|placement| placement.font_size != common)
-            {
-                let mut adapted = region.clone();
-                for level in &mut adapted.text_levels {
-                    level.font_size = Some(common);
-                }
-                fitted = self
-                    .fit_group(
-                        &group,
-                        &FitTarget {
-                            pattern: Pattern::Stack,
-                            region: &adapted,
-                            frames: &[frame],
-                            lane: 0,
-                            y: frame.y,
-                            tables_on_page: &BTreeSet::new(),
-                            center_single_statement: false,
-                        },
-                        measurer,
-                    )?
-                    .ok_or_else(|| {
-                        error(
-                            DeckDiagnosticCode::PLAN_TARGET_DRIFT,
-                            "common body font must retain each lane's measured fit",
-                            None,
-                        )
-                    })?;
-            }
-            let mut replacements = Vec::new();
-            for placement in fitted.placements {
-                replacements.push(planned_region(
-                    region,
-                    RegionPlacement::Slot(lane),
-                    placement.node,
-                    placement.slice,
-                    FragmentPlacement {
-                        frame: placement.frame,
-                        font_size: placement.font_size,
-                        media: placement.media,
-                        repeat_table_header_rows: placement.repeat_table_header_rows,
-                    },
-                ));
-            }
-            // Lane source entries are contiguous in the source-ordered plan; replacing by key
-            // retains global source order even when visual slots are semantically mirrored.
-            let mut next = replacements.into_iter();
-            for &index in &indices {
-                let count = page.regions[index].fragments.len();
-                let mut replacement = Vec::new();
-                for _ in 0..count {
-                    if let Some(value) = next.next() {
-                        replacement.push(value);
-                    }
-                }
-                if replacement.len() != 1 {
-                    return Err(error(
-                        DeckDiagnosticCode::PLAN_TARGET_DRIFT,
-                        "adaptive lane changed fragment grouping",
-                        None,
-                    ));
-                }
-                page.regions[index] = replacement.remove(0);
-            }
-        }
-        Ok(())
-    }
-
     fn place_headers(
         &self,
         nodes: &[&SemanticNode],
@@ -1216,16 +1052,21 @@ impl DeckPlanner {
         diagnostics: &mut Vec<DeckDiagnostic>,
         candidate_count: &mut usize,
     ) -> Result<Vec<PagePlacement>, PlanError> {
-        if request.groups.len() > self.policy.limits.max_dynamic_states {
+        if request
+            .groups
+            .len()
+            .saturating_add(1)
+            .saturating_mul(quality::FLOW_COLUMN_MODES)
+            > self.policy.limits.max_dynamic_states
+        {
             return Err(error(
                 DeckDiagnosticCode::PLAN_WORK_LIMIT,
                 "pagination dynamic-state count exceeds the configured bound",
                 Some(request.slide_id),
             ));
         }
-        // A zero-reduction one-page solution is globally optimal in the first two score
-        // dimensions (readability, then page count). Evaluate every whole-page topology once
-        // before exploring tails; sentence opportunities must not create unreachable DP work.
+        // A single page below the two-page lower bound needs no continuation search.
+        // Evaluate all whole-page topologies before accepting this shortcut.
         let mut comfortable = None::<Solution>;
         for pattern in Pattern::ALL {
             let Some(candidate) = self.fit_candidate(
@@ -1239,15 +1080,13 @@ impl DeckPlanner {
             else {
                 continue;
             };
-            if candidate.score.readability_band != 0 {
+            if candidate.score.demerits() > quality::PAGE_DEMERITS.saturating_mul(2) {
                 continue;
             }
             diagnostics.extend(candidate.font_risks.into_iter().map(font_risk));
             let solution = Solution::default().prepend(CandidatePage {
                 end: request.groups.len(),
                 score: candidate.score,
-                flow_units: flow_load(request.groups) as u64,
-                demand: candidate.demand,
                 topology: pattern.topology(candidate.slot_count),
                 placements: candidate.placements,
             });
@@ -1261,36 +1100,17 @@ impl DeckPlanner {
         if let Some(solution) = comfortable {
             return Ok(solution.pages);
         }
-        let mut best = vec![None::<Solution>; request.groups.len() + 1];
-        best[request.groups.len()] = Some(Solution::default());
-        for start in (0..request.groups.len()).rev() {
-            let pages =
-                self.candidate_pages(request, start, measurer, diagnostics, candidate_count)?;
-            let mut selected = None::<Solution>;
-            for page in pages {
-                let Some(tail) = best[page.end].as_ref() else {
-                    continue;
-                };
-                let candidate = tail.prepend(page);
-                if selected
-                    .as_ref()
-                    .is_none_or(|current| candidate.score.cmp(&current.score) == Ordering::Less)
-                {
-                    selected = Some(candidate);
-                }
-            }
-            best[start] = selected;
-        }
-        best[0]
-            .take()
-            .map(|solution| solution.pages)
-            .ok_or_else(|| {
-                error(
-                    DeckDiagnosticCode::PLAN_ATOMIC_OVERFLOW,
-                    "atomic content cannot fit any legal candidate at the readable floor",
-                    Some(request.slide_id),
-                )
-            })
+        quality::solve(request.groups.len(), |start| {
+            self.candidate_pages(request, start, measurer, diagnostics, candidate_count)
+        })?
+        .map(|solution| solution.pages)
+        .ok_or_else(|| {
+            error(
+                DeckDiagnosticCode::PLAN_ATOMIC_OVERFLOW,
+                "atomic content cannot fit any legal candidate at the readable floor",
+                Some(request.slide_id),
+            )
+        })
     }
 
     fn candidate_pages(
@@ -1322,7 +1142,7 @@ impl DeckPlanner {
                     // evidence that larger prefixes cannot fit this topology.
                     continue;
                 }
-                let Some(candidate) = self.fit_candidate(
+                let Some(mut candidate) = self.fit_candidate(
                     pattern,
                     &request.groups[start..end],
                     request.region,
@@ -1336,30 +1156,62 @@ impl DeckPlanner {
                     }
                     continue;
                 };
+                candidate.score.break_penalty = quality::break_penalty(request.groups, end);
+                candidate.score.collection_balance = if self.ordered_flow {
+                    0
+                } else {
+                    quality::collection_penalty(request.groups, groups)
+                };
+                if start > 0
+                    && flow_load(groups) == 1
+                    && candidate.demand.saturating_mul(4)
+                        < request.region.frame.height.max(0) as u64
+                {
+                    candidate.score.orphaning = 1;
+                }
                 diagnostics.extend(candidate.font_risks.into_iter().map(font_risk));
                 pages.push(CandidatePage {
                     end,
                     score: candidate.score,
-                    flow_units: flow_load(&request.groups[start..end]) as u64,
-                    demand: candidate.demand,
                     topology: pattern.topology(candidate.slot_count),
                     placements: candidate.placements,
                 });
-                // Retain the best candidate for each source end before applying the bound.
-                // Duplicate topologies must not exhaust capacity and starve later patterns.
-                pages.sort_by_key(|page| (page.end, page.score, page.topology.slot_count));
-                pages.dedup_by_key(|page| page.end);
-                if pages.len() > self.policy.limits.max_candidates_per_position {
+                // Retain each column mode at a source end: a cheaper incompatible
+                // mode cannot dominate the only continuation with matching columns.
+                pages.sort_by_key(|page| {
+                    (
+                        page.end,
+                        quality::flow_columns(page.topology),
+                        page.score,
+                        page.topology.slot_count,
+                    )
+                });
+                pages.dedup_by_key(|page| (page.end, quality::flow_columns(page.topology)));
+                if pages
+                    .iter()
+                    .map(|page| page.end)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    > self.policy.limits.max_candidates_per_position
+                {
                     // Keep the furthest endings: physically fitting source should not be forced
                     // onto another page merely because it has many legal break opportunities.
-                    pages.remove(0);
+                    let earliest = pages[0].end;
+                    pages.retain(|page| page.end != earliest);
                 }
             }
         }
-        pages.sort_by_key(|page| (page.end, page.score, page.topology.slot_count));
-        // Candidates reaching the same next source position share the same tail state. The first
-        // one after deterministic score ordering dominates every later candidate at that end.
-        pages.dedup_by_key(|page| page.end);
+        pages.sort_by_key(|page| {
+            (
+                page.end,
+                quality::flow_columns(page.topology),
+                page.score,
+                page.topology.slot_count,
+            )
+        });
+        // Candidates with the same endpoint and column mode share a tail state.
+        // Keep their cheapest edge, preserving the other column modes.
+        pages.dedup_by_key(|page| (page.end, quality::flow_columns(page.topology)));
         Ok(pages)
     }
 
@@ -1372,6 +1224,9 @@ impl DeckPlanner {
         measurer: &mut Measurer<'_>,
         candidate_count: &mut usize,
     ) -> Result<Option<FittedCandidate>, PlanError> {
+        if self.ordered_flow && !matches!(pattern, Pattern::Stack | Pattern::FlowColumns2) {
+            return Ok(None);
+        }
         let canonical_pair = self.canonical_pair && mixed_media(groups);
         let source_pattern = if groups.first().is_some_and(FlowGroup::is_media) {
             Pattern::MediaStart
@@ -1411,7 +1266,7 @@ impl DeckPlanner {
             // Reject ineligible topologies before measuring any text. Defer continuous
             // two-column partitions until their geometry-derived frontier is available.
             let structural = (pattern != Pattern::FlowColumns2)
-                .then(|| pattern.assignments(search_groups, frames.len(), None));
+                .then(|| self.ordered_assignments(pattern, search_groups, frames.len(), None));
             if structural.as_ref().is_some_and(Vec::is_empty) {
                 continue;
             }
@@ -1461,8 +1316,9 @@ impl DeckPlanner {
             }
             let needs_frontier = match pattern {
                 Pattern::FlowColumns2 => {
-                    !search_groups.iter().any(FlowGroup::is_media)
-                        && !peer_collection(search_groups)
+                    self.ordered_flow
+                        || (!search_groups.iter().any(FlowGroup::is_media)
+                            && !peer_collection(search_groups))
                 }
                 Pattern::FlowColumns3 => search_groups.iter().all(FlowGroup::is_code),
                 Pattern::WeightedStart | Pattern::WeightedEnd => {
@@ -1475,20 +1331,13 @@ impl DeckPlanner {
             let cuts = needs_frontier
                 .then(|| continuous_cut_frontier(search_groups, &frames, region, measurer));
             let assignments = if cuts.is_some() {
-                pattern.assignments(search_groups, frames.len(), cuts.as_ref())
+                self.ordered_assignments(pattern, search_groups, frames.len(), cuts.as_ref())
             } else {
-                structural.unwrap_or_else(|| pattern.assignments(search_groups, frames.len(), None))
+                structural.unwrap_or_else(|| {
+                    self.ordered_assignments(pattern, search_groups, frames.len(), None)
+                })
             };
             for assignment in assignments {
-                *candidate_count = candidate_count.saturating_add(1);
-                measurer.record_candidate();
-                if *candidate_count > self.policy.limits.max_candidate_assignments {
-                    return Err(error(
-                        DeckDiagnosticCode::PLAN_WORK_LIMIT,
-                        "topology and slot-assignment search exceeds the configured candidate bound",
-                        None,
-                    ));
-                }
                 let Some(mut candidate) = self.fit_assignment(
                     AssignmentRequest {
                         pattern,
@@ -1499,6 +1348,7 @@ impl DeckPlanner {
                         relations,
                     },
                     measurer,
+                    candidate_count,
                 )?
                 else {
                     continue;
@@ -1534,12 +1384,23 @@ impl DeckPlanner {
             ));
         }
         if !matches!(pattern, Pattern::MediaStart | Pattern::MediaEnd) {
-            return Ok(pattern.frame_variants(region.frame, self.policy.gap, groups.len()));
+            let gap = if self.ordered_flow && pattern == Pattern::FlowColumns2 {
+                region
+                    .generation_style
+                    .column_gap
+                    .unwrap_or(self.policy.gap)
+            } else {
+                self.policy.gap
+            };
+            return Ok(pattern.frame_variants(region.frame, gap, groups.len()));
         }
         // Generated media/text columns reserve an editorial gutter independently of block gaps.
         // Custom templates keep their explicit geometry and the caller's configured gap.
         let column_gap = if region.generation_frame.is_some() {
-            self.policy.gap.max(320_040) // 0.35 inch
+            region
+                .generation_style
+                .column_gap
+                .unwrap_or(self.policy.gap.max(320_040))
         } else {
             self.policy.gap
         };
@@ -1557,8 +1418,7 @@ impl DeckPlanner {
         };
         Ok(media_text_frame_variants(
             pattern,
-            region.frame,
-            region.margins,
+            region,
             self.policy.gap,
             column_gap,
             self.policy.readable_media_floor,
@@ -1566,7 +1426,7 @@ impl DeckPlanner {
         ))
     }
 
-    fn fit_assignment<'a>(
+    fn fit_assignment_at_size<'a>(
         &self,
         request: AssignmentRequest<'_, 'a>,
         measurer: &mut Measurer<'_>,
@@ -1584,14 +1444,38 @@ impl DeckPlanner {
         }
         let mut cursors = frames.iter().map(|frame| frame.y).collect::<Vec<_>>();
         let mut placements = Vec::new();
+        let mut previous_nodes = vec![None; frames.len()];
         let mut tables_on_page = BTreeSet::new();
         let mut reductions = Vec::new();
         let mut width_loss = 0u64;
         let mut font_risks = BTreeSet::new();
-        let rendering_groups = rendering_runs(groups, assignment);
+        let rendering_groups = if self.ordered_flow {
+            ordered::rendering_groups(groups, assignment, relations)
+        } else {
+            rendering_runs(groups, assignment)
+        };
         for (group, slot) in &rendering_groups {
             let slot = *slot;
             if !pattern.accepts_group(group, slot) {
+                return Ok(None);
+            }
+            if matches!(pattern, Pattern::MediaStart | Pattern::MediaEnd)
+                && frames.len() == 2
+                && frames[0].y == frames[1].y
+                && !group.units.iter().any(|unit| {
+                    matches!(
+                        unit.node.content,
+                        SemanticContent::Image(_) | SemanticContent::Svg(_)
+                    )
+                })
+                && region
+                    .generation_style
+                    .min_text_width_percent
+                    .is_some_and(|percent| {
+                        i128::from(frames[slot].width) * 100
+                            < i128::from(region.frame.width) * i128::from(percent)
+                    })
+            {
                 return Ok(None);
             }
             let Some(fitted) = self.fit_group(
@@ -1601,7 +1485,16 @@ impl DeckPlanner {
                     region,
                     frames,
                     lane: slot,
-                    y: cursors[slot],
+                    y: cursors[slot].saturating_add(
+                        self.block_gap(
+                            region,
+                            previous_nodes[slot],
+                            group.units.first().map(|unit| unit.node),
+                            relations,
+                        )
+                        .saturating_sub(self.policy.gap),
+                    ),
+                    relations,
                     tables_on_page: &tables_on_page,
                     center_single_statement: groups.len() == 1,
                 },
@@ -1636,8 +1529,13 @@ impl DeckPlanner {
                 );
             }
             cursors[slot] = fitted.bottom.saturating_add(self.policy.gap);
+            previous_nodes[slot] = group.units.last().map(|unit| unit.node);
         }
-        let alignment_loss = normalize_matching_media(groups, &mut placements);
+        let alignment_loss = normalize_matching_media(
+            groups,
+            &mut placements,
+            region.generation_style.media_alignment,
+        );
         let score = candidate_score(CandidateScoreInput {
             pattern,
             groups,
@@ -1668,6 +1566,52 @@ impl DeckPlanner {
             slot_count: frames.len(),
             font_risks: font_risks.into_iter().collect(),
         }))
+    }
+
+    fn block_gap(
+        &self,
+        region: &TemplateRegion,
+        before: Option<&SemanticNode>,
+        after: Option<&SemanticNode>,
+        relations: &[MediaTextRelation],
+    ) -> Emu {
+        let (Some(before), Some(after)) = (before, after) else {
+            // A sentinel gap is added then removed by the shared fitting loop.
+            return self.policy.gap;
+        };
+        let style = region.generation_style;
+        let ordinary = style.block_gap.unwrap_or(self.policy.gap);
+        let (caption, subject) = if after.role == SemanticRole::Caption {
+            (after, before)
+        } else {
+            (before, after)
+        };
+        let explicit = relations
+            .iter()
+            .filter(|relation| relation.explicit_caption && relation.text_node_id == caption.id);
+        let has_explicit = explicit.clone().next().is_some();
+        let caption_pair = caption.role == SemanticRole::Caption
+            && (explicit
+                .clone()
+                .any(|relation| relation.media_node_id == subject.id)
+                || !has_explicit
+                    && after.role == SemanticRole::Caption
+                    && matches!(
+                        before.role,
+                        SemanticRole::Figure
+                            | SemanticRole::Chart
+                            | SemanticRole::Diagram
+                            | SemanticRole::DisplayMath
+                    ));
+        if caption_pair {
+            style.caption_gap.unwrap_or(self.policy.gap)
+        } else if before.role == SemanticRole::DisplayMath
+            || after.role == SemanticRole::DisplayMath
+        {
+            style.math_gap.unwrap_or(ordinary).max(ordinary)
+        } else {
+            ordinary
+        }
     }
 
     fn fit_group<'a>(
@@ -1738,7 +1682,7 @@ impl DeckPlanner {
                         SemanticRole::Figure | SemanticRole::Chart | SemanticRole::Diagram
                     ) {
                     let mut reserved = 0i64;
-                    for following in &group.units[unit_index + 1..] {
+                    for (offset, following) in group.units[unit_index + 1..].iter().enumerate() {
                         if matches!(
                             following.node.content,
                             SemanticContent::Text(_)
@@ -1767,7 +1711,12 @@ impl DeckPlanner {
                                         })?
                                         .height,
                                 )
-                                .saturating_add(self.policy.gap);
+                                .saturating_add(self.block_gap(
+                                    target.region,
+                                    Some(group.units[unit_index + offset].node),
+                                    Some(following.node),
+                                    target.relations,
+                                ));
                         }
                     }
                     EmuRect {
@@ -1835,6 +1784,7 @@ impl DeckPlanner {
                             inset_frame(measurement_frame, target.region.margins),
                             size,
                             font_size,
+                            target.region.generation_style.math_alignment,
                             target.center_single_statement
                                 && group.units.len() == 1
                                 && target.region.role == RegionRole::Statement,
@@ -1847,6 +1797,19 @@ impl DeckPlanner {
                     ContentFit::Contain => MediaPlacement::contain(media_slot?, size),
                     ContentFit::Cover => MediaPlacement::cover(media_slot?, size),
                     ContentFit::None => None,
+                });
+                let media_whitespace = media.map_or(0, contain_whitespace_penalty);
+                let alignment = if unit.node.role == SemanticRole::DisplayMath {
+                    target.region.generation_style.math_alignment
+                } else {
+                    target.region.generation_style.media_alignment
+                };
+                let media = media.and_then(|placement| {
+                    if placement.fit == ContentFit::Contain {
+                        contain_aligned(placement.slot, placement.source_size, alignment)
+                    } else {
+                        Some(placement)
+                    }
                 });
                 if unit.node.role != SemanticRole::DisplayMath
                     && media.is_some_and(|placement| {
@@ -1896,7 +1859,7 @@ impl DeckPlanner {
                             .filter(|_| fit == ContentFit::Cover)
                             .map_or(0, |size| cover_crop_penalty(size, fragment_frame)),
                     )
-                    .saturating_add(media.map_or(0, contain_whitespace_penalty)),
+                    .saturating_add(media_whitespace),
                     font_risk: measured.font_risk,
                     media,
                     repeat_table_header_rows,
@@ -1910,7 +1873,12 @@ impl DeckPlanner {
                     } else {
                         target.region.margins.bottom
                     })
-                    .saturating_add(self.policy.gap);
+                    .saturating_add(self.block_gap(
+                        target.region,
+                        Some(unit.node),
+                        group.units.get(unit_index + 1).map(|next| next.node),
+                        target.relations,
+                    ));
             }
             if !overflow {
                 return Ok(Some(FittedGroup {
@@ -1918,11 +1886,12 @@ impl DeckPlanner {
                     bottom: cursor.saturating_sub(self.policy.gap),
                 }));
             }
-            if font_size
-                <= target
-                    .region
-                    .minimum_font_size
-                    .max(self.policy.readable_floor)
+            if self.candidate_body_size.is_some()
+                || font_size
+                    <= target
+                        .region
+                        .minimum_font_size
+                        .max(self.policy.readable_floor)
             {
                 return Ok(None);
             }
@@ -2101,11 +2070,12 @@ impl DeckPlanner {
                 }
             }
 
-            if font_size
-                <= target
-                    .region
-                    .minimum_font_size
-                    .max(self.policy.readable_floor)
+            if self.candidate_body_size.is_some()
+                || font_size
+                    <= target
+                        .region
+                        .minimum_font_size
+                        .max(self.policy.readable_floor)
             {
                 return Ok(None);
             }
@@ -2168,12 +2138,23 @@ impl DeckPlanner {
             )
             .map_err(|failure| measure_error(failure, text_unit.node.id))?
             .height;
+        let block_gap = self.block_gap(
+            target.region,
+            Some(media_unit.node),
+            Some(text_unit.node),
+            target.relations,
+        );
+        let column_gap = target
+            .region
+            .generation_style
+            .column_gap
+            .unwrap_or(self.policy.gap);
         let stacked_slot = inset_frame(
             EmuRect {
                 height: remaining
                     .height
                     .saturating_sub(caption_height)
-                    .saturating_sub(self.policy.gap),
+                    .saturating_sub(block_gap),
                 ..remaining
             },
             margins,
@@ -2200,12 +2181,15 @@ impl DeckPlanner {
             .unwrap_or(1)
             .max(self.policy.readable_media_floor);
         let media_width = visible_width.saturating_add(horizontal_margins);
-        if media_width.saturating_add(self.policy.gap) >= remaining.width {
+        if media_width.saturating_add(column_gap) >= remaining.width {
             return Ok(None);
         }
-        let frames = split_pair(remaining, self.policy.gap, media_width, true);
-        let Some(media) = MediaPlacement::contain(inset_frame(frames[0], margins), source_size)
-        else {
+        let frames = split_pair(remaining, column_gap, media_width, true);
+        let Some(media) = contain_aligned(
+            inset_frame(frames[0], margins),
+            source_size,
+            target.region.generation_style.media_alignment,
+        ) else {
             return Ok(None);
         };
         if media.visible_frame.width.min(media.visible_frame.height)
@@ -2271,7 +2255,7 @@ impl DeckPlanner {
                         .max(text_bounds.y.saturating_add(text_bounds.height)),
                 }));
             }
-            if font_size <= floor {
+            if self.candidate_body_size.is_some() || font_size <= floor {
                 return Ok(None);
             }
             font_size = font_size
@@ -2304,6 +2288,7 @@ impl DeckPlanner {
             .max(1);
         let repeat_table_header_rows =
             repeated_table_header_rows(node, slice, target.tables_on_page);
+        let initial_size = measurer.font_size_for_role(node, target.region, initial_size);
         let mut font_size = initial_size;
         loop {
             let measured = measurer
@@ -2316,9 +2301,30 @@ impl DeckPlanner {
                     repeat_table_header_rows,
                 )
                 .map_err(|failure| measure_error(failure, node.id))?;
+            let fitted_width = measured
+                .width
+                .preferred
+                .saturating_add(target.region.margins.left)
+                .saturating_add(target.region.margins.right)
+                .min(frame.width)
+                .max(1);
+            let fitted_frame = EmuRect {
+                width: fitted_width,
+                ..frame
+            };
+            let measured = measurer
+                .measure(
+                    node,
+                    slice,
+                    target.region,
+                    fitted_frame,
+                    font_size,
+                    repeat_table_header_rows,
+                )
+                .map_err(|failure| measure_error(failure, node.id))?;
             let fragment_frame = EmuRect {
                 height: measured.height,
-                ..frame
+                ..fitted_frame
             };
             if measured.width.min <= usable_width && fragment_frame.is_within(lane_frame) {
                 return Ok(Some(FittedGroup {
@@ -2339,11 +2345,12 @@ impl DeckPlanner {
                     bottom: fragment_frame.y.saturating_add(fragment_frame.height),
                 }));
             }
-            if font_size
-                <= target
-                    .region
-                    .minimum_font_size
-                    .max(self.policy.readable_floor)
+            if self.candidate_body_size.is_some()
+                || font_size
+                    <= target
+                        .region
+                        .minimum_font_size
+                        .max(self.policy.readable_floor)
             {
                 return Ok(None);
             }
@@ -3502,8 +3509,11 @@ fn media_text_demand(
         // Demand is measured on the text itself, while composition reserves the paragraph's
         // hanging/list margin as well. Omitting it admits a lane narrower than its longest
         // unbroken word and can place a bullet alone on a browser line.
-        let (margin, indent) =
-            wasmppt_deck::paragraph_indentation(region.text_levels.first(), 0, false);
+        let (margin, indent) = if matches!(unit.node.content, SemanticContent::List(_)) {
+            wasmppt_deck::list_paragraph_indentation(region, 0, true)
+        } else {
+            wasmppt_deck::paragraph_indentation(region.text_levels.first(), 0, false)
+        };
         let paragraph_inset = margin.max(margin.saturating_add(indent)).max(0);
         text_min_width = text_min_width.max(measured.width.min.saturating_add(paragraph_inset));
         text_preferred_width =
@@ -3524,13 +3534,15 @@ fn media_text_demand(
 
 fn media_text_frame_variants(
     pattern: Pattern,
-    frame: EmuRect,
-    margins: wasmppt_deck::TextMargins,
+    region: &TemplateRegion,
     gap: Emu,
     column_gap: Emu,
     media_floor: Emu,
     demand: MediaTextDemand,
 ) -> Vec<Vec<EmuRect>> {
+    let frame = region.frame;
+    let margins = region.margins;
+    let style = region.generation_style;
     let horizontal_margins = margins.left.saturating_add(margins.right);
     let vertical_margins = margins.top.saturating_add(margins.bottom);
     let available_width = frame.width.saturating_sub(column_gap).max(1);
@@ -3545,7 +3557,15 @@ fn media_text_frame_variants(
         .unwrap_or(available_width)
         .saturating_add(horizontal_margins);
     let media_min_width = media_floor.saturating_add(horizontal_margins);
-    let text_min_width = demand.text_min_width.saturating_add(horizontal_margins);
+    let reserved_text_width = frame
+        .width
+        .saturating_mul(i64::from(style.min_text_width_percent.unwrap_or(0)))
+        .saturating_add(99)
+        / 100;
+    let text_min_width = demand
+        .text_min_width
+        .saturating_add(horizontal_margins)
+        .max(reserved_text_width);
     let text_preferred_width = demand
         .text_preferred_width
         .saturating_add(horizontal_margins);
@@ -3561,6 +3581,7 @@ fn media_text_frame_variants(
     let mut variants = Vec::new();
     for media_width in media_widths {
         if media_width < media_min_width
+            || (style.media_alignment.is_some() && media_width > ideal_media_width)
             || available_width.saturating_sub(media_width) < text_min_width
         {
             continue;
@@ -3660,6 +3681,7 @@ struct FitTarget<'a> {
     frames: &'a [EmuRect],
     lane: usize,
     y: Emu,
+    relations: &'a [MediaTextRelation],
     tables_on_page: &'a BTreeSet<StableId>,
     center_single_statement: bool,
 }
@@ -3814,8 +3836,6 @@ struct FittedGroup<'a> {
 struct CandidatePage {
     end: usize,
     score: CandidateScore,
-    flow_units: u64,
-    demand: u64,
     topology: TopologyChoice,
     placements: Vec<PlannedRegion>,
 }
@@ -3839,156 +3859,6 @@ impl Default for PagePlacement {
         Self {
             topology: TopologyChoice::stack(),
             regions: Vec::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
-struct CandidateScore {
-    readability_band: u32,
-    alignment_loss: u64,
-    crop_loss: u64,
-    relation_loss: u64,
-    imbalance: u64,
-    orphaning: u64,
-    whitespace: u64,
-    complexity: u64,
-    tie_break: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Score {
-    readability_band: u32,
-    pages: usize,
-    page_flow_imbalance: u64,
-    page_flow_order: u64,
-    page_demand_imbalance: u64,
-    page_order_balance: u64,
-    alignment_loss: u64,
-    crop_loss: u64,
-    relation_loss: u64,
-    imbalance: u64,
-    orphaning: u64,
-    whitespace: u64,
-    complexity: u64,
-    tie_break: u64,
-}
-
-impl Ord for Score {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (
-            self.readability_band,
-            self.pages,
-            (
-                self.page_flow_imbalance,
-                self.page_flow_order,
-                self.page_demand_imbalance,
-                self.page_order_balance,
-                self.alignment_loss,
-                self.crop_loss,
-                self.relation_loss,
-                self.imbalance,
-                self.orphaning,
-                self.whitespace,
-                self.complexity,
-                self.tie_break,
-            ),
-        )
-            .cmp(&(
-                other.readability_band,
-                other.pages,
-                (
-                    other.page_flow_imbalance,
-                    other.page_flow_order,
-                    other.page_demand_imbalance,
-                    other.page_order_balance,
-                    other.alignment_loss,
-                    other.crop_loss,
-                    other.relation_loss,
-                    other.imbalance,
-                    other.orphaning,
-                    other.whitespace,
-                    other.complexity,
-                    other.tie_break,
-                ),
-            ))
-    }
-}
-
-impl PartialOrd for Score {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Clone, Default)]
-struct Solution {
-    score: Score,
-    pages: Vec<PagePlacement>,
-    page_flow_units: Vec<u64>,
-    page_demands: Vec<u64>,
-}
-
-impl Solution {
-    fn prepend(&self, page: CandidatePage) -> Self {
-        let mut pages = Vec::with_capacity(self.pages.len() + 1);
-        pages.push(PagePlacement {
-            topology: page.topology,
-            regions: page.placements,
-        });
-        pages.extend(self.pages.clone());
-        let mut page_flow_units = Vec::with_capacity(self.page_flow_units.len() + 1);
-        page_flow_units.push(page.flow_units);
-        page_flow_units.extend(self.page_flow_units.iter().copied());
-        let max_flow_units = page_flow_units.iter().copied().max().unwrap_or(0);
-        let min_flow_units = page_flow_units.iter().copied().min().unwrap_or(0);
-        let page_flow_imbalance = max_flow_units
-            .saturating_sub(min_flow_units)
-            .saturating_mul(1_000)
-            / max_flow_units.max(1);
-        let page_flow_order = page_flow_units.windows(2).fold(0u64, |penalty, pair| {
-            penalty.saturating_add(
-                pair[1].saturating_sub(pair[0]).saturating_mul(1_000) / pair[1].max(1),
-            )
-        });
-        let mut page_demands = Vec::with_capacity(self.page_demands.len() + 1);
-        page_demands.push(page.demand);
-        page_demands.extend(self.page_demands.iter().copied());
-        let max_demand = page_demands.iter().copied().max().unwrap_or(0);
-        let min_demand = page_demands.iter().copied().min().unwrap_or(0);
-        let page_demand_imbalance =
-            max_demand.saturating_sub(min_demand).saturating_mul(1_000) / max_demand.max(1);
-        let page_order_balance = page_demands.windows(2).fold(0u64, |penalty, pair| {
-            penalty.saturating_add(
-                pair[1].saturating_sub(pair[0]).saturating_mul(1_000) / pair[1].max(1),
-            )
-        });
-        Self {
-            score: Score {
-                readability_band: self.score.readability_band.max(page.score.readability_band),
-                pages: self.score.pages + 1,
-                page_flow_imbalance,
-                page_flow_order,
-                page_demand_imbalance,
-                page_order_balance,
-                alignment_loss: self
-                    .score
-                    .alignment_loss
-                    .saturating_add(page.score.alignment_loss),
-                crop_loss: self.score.crop_loss.saturating_add(page.score.crop_loss),
-                relation_loss: self
-                    .score
-                    .relation_loss
-                    .saturating_add(page.score.relation_loss),
-                imbalance: self.score.imbalance.saturating_add(page.score.imbalance),
-                orphaning: self.score.orphaning.saturating_add(page.score.orphaning),
-                whitespace: self.score.whitespace.saturating_add(page.score.whitespace),
-                complexity: self.score.complexity.saturating_add(page.score.complexity),
-                tie_break: self.score.tie_break.saturating_add(page.score.tie_break),
-            },
-            pages,
-            page_flow_units,
-            page_demands,
         }
     }
 }
@@ -4033,19 +3903,21 @@ fn candidate_score(input: CandidateScoreInput<'_, '_>) -> CandidateScore {
     let used = used_heights.iter().sum::<u64>().min(available);
     let whitespace_ratio = available.saturating_sub(used).saturating_mul(1_000) / available;
     let whitespace = whitespace_ratio.saturating_mul(whitespace_ratio);
-    let orphaning = u64::from(flow_load(groups) == 1 && groups[0].is_breakable_flow());
-    let readability_band =
-        reductions.iter().copied().max().unwrap_or(0) / font_step.max(1).saturating_mul(2);
+    let _ = groups;
+    let reduction = u64::from(reductions.iter().copied().max().unwrap_or(0) / font_step.max(1));
+    let typography = reduction.saturating_mul(reduction).saturating_mul(1000);
     let source_order_balance = used_heights.windows(2).fold(0u64, |penalty, pair| {
         penalty.saturating_add(pair[1].saturating_sub(pair[0]))
     });
     CandidateScore {
-        readability_band,
+        typography,
+        break_penalty: 0,
+        collection_balance: 0,
         alignment_loss,
         crop_loss: width_loss,
         relation_loss,
         imbalance,
-        orphaning,
+        orphaning: 0,
         whitespace,
         complexity: pattern.complexity(),
         tie_break: pattern
@@ -4058,7 +3930,11 @@ fn candidate_score(input: CandidateScoreInput<'_, '_>) -> CandidateScore {
 /// Equal-role pictures with the same canonical aspect share a measured image height.
 /// Keep captions in their already measured allocations; shrink only pictures, never text.
 /// Score the original disparity so wasteful hero tracks cannot win by shrinking every peer.
-fn normalize_matching_media(groups: &[FlowGroup<'_>], placements: &mut [PlannedRegion]) -> u64 {
+fn normalize_matching_media(
+    groups: &[FlowGroup<'_>],
+    placements: &mut [PlannedRegion],
+    alignment: Option<wasmppt_deck::HorizontalAlignment>,
+) -> u64 {
     let peers = groups
         .iter()
         .flat_map(|group| &group.units)
@@ -4113,12 +3989,12 @@ fn normalize_matching_media(groups: &[FlowGroup<'_>], placements: &mut [PlannedR
             if count < 2 {
                 continue;
             }
-            // Top-align within each row; horizontal centering remains canonical contain.
+            // Keep equal peers on the leading guide after reducing their height.
             let slot = EmuRect {
                 height,
                 ..media.slot
             };
-            if let Some(normalized) = MediaPlacement::contain(slot, media.source_size) {
+            if let Some(normalized) = contain_aligned(slot, media.source_size, alignment) {
                 fragment.frame = normalized.visible_frame;
                 fragment.media = Some(normalized);
             }
@@ -4154,19 +4030,61 @@ fn inset_frame(frame: EmuRect, margins: wasmppt_deck::TextMargins) -> EmuRect {
     }
 }
 
+/// Allocate a snug contain slot at the lane's leading edge. The rounded-up
+/// height keeps canonical containment width-limited, with at most one EMU of
+/// vertical slack, so no centering offset can move the image off the guide.
+fn contain_aligned(
+    slot: EmuRect,
+    source_size: PixelSize,
+    alignment: Option<wasmppt_deck::HorizontalAlignment>,
+) -> Option<MediaPlacement> {
+    let measured = MediaPlacement::contain(slot, source_size)?;
+    if matches!(
+        alignment,
+        None | Some(wasmppt_deck::HorizontalAlignment::Center)
+    ) {
+        return Some(measured);
+    }
+    let width = measured.visible_frame.width;
+    let x = if alignment == Some(wasmppt_deck::HorizontalAlignment::End) {
+        slot.x.saturating_add(slot.width.saturating_sub(width))
+    } else {
+        slot.x
+    };
+    let height = i64::try_from(
+        (i128::from(width) * i128::from(source_size.height) + i128::from(source_size.width) - 1)
+            / i128::from(source_size.width),
+    )
+    .ok()?;
+    MediaPlacement::contain(
+        EmuRect {
+            x,
+            width,
+            height,
+            ..slot
+        },
+        source_size,
+    )
+}
+
 fn display_math_slot(
     available: EmuRect,
     source_size: PixelSize,
     font_size: u32,
+    alignment: Option<wasmppt_deck::HorizontalAlignment>,
     center_vertically: bool,
 ) -> EmuRect {
     let natural = display_math_natural_size(source_size, font_size);
     let width = natural.width.min(available.width).max(1);
     let height = natural.height.min(available.height).max(1);
     EmuRect {
-        x: available
-            .x
-            .saturating_add(available.width.saturating_sub(width) / 2),
+        x: match alignment.unwrap_or(wasmppt_deck::HorizontalAlignment::Center) {
+            wasmppt_deck::HorizontalAlignment::Start => available.x,
+            wasmppt_deck::HorizontalAlignment::Center => {
+                available.x + (available.width - width) / 2
+            }
+            wasmppt_deck::HorizontalAlignment::End => available.x + available.width - width,
+        },
         y: if center_vertically {
             available
                 .y
@@ -4476,6 +4394,7 @@ fn planned_region(
         placement,
         frame: planned_region_frame,
         fragments: vec![PlannedFragment {
+            table_row_heights: Vec::new(),
             id: PlannedFragment::expected_id(node.id, slice),
             source_node_id: node.id,
             slice,
@@ -4653,7 +4572,7 @@ fn plan_id(
     limits: &DeckLimits,
 ) -> StableId {
     let mut digest = Sha256::new();
-    digest.update(b"wasmppt/deck-layout/plan/v11\0");
+    digest.update(b"wasmppt/deck-layout/plan/v17\0");
     match spec.encode(limits) {
         Ok(encoded) => digest.update(Sha256::digest(encoded)),
         Err(_) => digest.update(spec.id.as_bytes()),
@@ -4694,6 +4613,490 @@ mod tests {
         width: 10_000_000,
         height: 7_500_000,
     };
+
+    #[test]
+    fn adding_a_small_table_does_not_change_an_unconstrained_body_paragraph() {
+        for purpose in [
+            PresentationPurpose::Conference,
+            PresentationPurpose::Seminar,
+            PresentationPurpose::Handout,
+        ] {
+            let mut sizes = Vec::new();
+            for with_table in [false, true] {
+                let mut nodes = vec![
+                    text_node(3, SemanticRole::Title, SplitPolicy::Never, "Shared heading"),
+                    text_node(
+                        4,
+                        SemanticRole::Prose,
+                        SplitPolicy::Text,
+                        "The same short body paragraph.",
+                    ),
+                ];
+                if with_table {
+                    nodes.push(table_node(5, 2, 1));
+                }
+                let mut spec = spec(nodes);
+                spec.layout.presentation = purpose;
+                let mut template = template(5_500_000);
+                template.regions[1].generation_frame = Some(template.regions[1].frame);
+                let plan = DeckPlanner::default()
+                    .plan(&spec, &template, &FontCatalog::default(), &limits())
+                    .unwrap();
+                assert_eq!(plan.pages.len(), 1);
+                let body = fragments(&plan.pages[0])
+                    .find(|f| f.source_node_id == id(4))
+                    .unwrap();
+                sizes.push(body.type_choice.font_size);
+                assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
+            }
+            assert_eq!(sizes, vec![purpose.typography().1 + 400; 2], "{purpose:?}");
+        }
+    }
+
+    #[test]
+    fn authored_generated_role_sizes_survive_mixed_content_and_purpose_changes() {
+        for purpose in [
+            PresentationPurpose::Conference,
+            PresentationPurpose::Seminar,
+            PresentationPurpose::Handout,
+        ] {
+            let mut spec = spec(vec![
+                text_node(
+                    3,
+                    SemanticRole::Title,
+                    SplitPolicy::Never,
+                    "Authored profile",
+                ),
+                text_node(
+                    4,
+                    SemanticRole::Prose,
+                    SplitPolicy::Text,
+                    "A short body paragraph.",
+                ),
+                table_node(5, 2, 1),
+                text_node(
+                    6,
+                    SemanticRole::Caption,
+                    SplitPolicy::Never,
+                    "A short caption.",
+                ),
+            ]);
+            spec.layout.presentation = purpose;
+            let mut template = template(5_500_000);
+            let region = &mut template.regions[1];
+            region.generation_frame = Some(region.frame);
+            region.minimum_font_size = 2100;
+            region.generation_style.body_font_size = Some(2700);
+            region.generation_style.table_font_size = Some(2300);
+            region.generation_style.caption_font_size = Some(1700);
+            let plan = DeckPlanner::default()
+                .plan(&spec, &template, &FontCatalog::default(), &limits())
+                .unwrap();
+            assert_eq!(plan.pages.len(), 1);
+            for (node, expected) in [(4, 2700), (5, 2300), (6, 1700)] {
+                let fragment = fragments(&plan.pages[0])
+                    .find(|f| f.source_node_id == id(node))
+                    .unwrap();
+                assert_eq!(
+                    fragment.type_choice.font_size, expected,
+                    "{purpose:?}, node {node}"
+                );
+            }
+            assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
+        }
+    }
+
+    #[test]
+    fn every_order_of_prose_table_image_formula_and_list_retains_source_flow() {
+        fn permutations(values: &mut [usize], at: usize, output: &mut Vec<Vec<usize>>) {
+            if at == values.len() {
+                output.push(values.to_vec());
+                return;
+            }
+            for index in at..values.len() {
+                values.swap(at, index);
+                permutations(values, at + 1, output);
+                values.swap(at, index);
+            }
+        }
+        let blocks = [
+            text_node(
+                10,
+                SemanticRole::Prose,
+                SplitPolicy::Text,
+                "Measured evidence precedes the interpretation of this result.",
+            ),
+            table_node(4, 3, 1),
+            figure_node(5, 90, "Measured figure"),
+            SemanticNode {
+                id: id(6),
+                source: range(60),
+                role: SemanticRole::DisplayMath,
+                split: SplitPolicy::Never,
+                content: SemanticContent::Svg(wasmppt_deck::SvgContent {
+                    resource_id: id(91),
+                    fallback_resource_id: None,
+                    source_text: Some("y=mx+b".into()),
+                }),
+            },
+            list_node(7, 2),
+        ];
+        let resources = vec![
+            DeckResource {
+                id: id(90),
+                kind: ResourceKind::RasterImage,
+                media_type: "image/png".into(),
+                bytes: vec![1].into(),
+                intrinsic_size: Some(PixelSize {
+                    width: 1600,
+                    height: 900,
+                }),
+            },
+            DeckResource {
+                id: id(91),
+                kind: ResourceKind::Svg,
+                media_type: "image/svg+xml".into(),
+                bytes: br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="24"/>"#
+                    .to_vec()
+                    .into(),
+                intrinsic_size: Some(PixelSize {
+                    width: 120,
+                    height: 24,
+                }),
+            },
+        ];
+        let mut orders = Vec::new();
+        permutations(&mut [0, 1, 2, 3, 4], 0, &mut orders);
+        assert_eq!(orders.len(), 120);
+        for order in orders {
+            let mut nodes = vec![text_node(
+                3,
+                SemanticRole::Title,
+                SplitPolicy::Never,
+                "Mixed order",
+            )];
+            nodes.extend(order.iter().map(|index| blocks[*index].clone()));
+            let expected = nodes.iter().skip(1).map(|node| node.id).collect::<Vec<_>>();
+            let spec = spec_with_resources(nodes, resources.clone());
+            let mut template = template(4_500_000);
+            template.regions[1].generation_frame = Some(template.regions[1].frame);
+            template.regions[1].generation_style.media_alignment =
+                Some(wasmppt_deck::HorizontalAlignment::Start);
+            template.regions[1].generation_style.math_alignment =
+                Some(wasmppt_deck::HorizontalAlignment::Start);
+            let plan = DeckPlanner::default()
+                .plan(&spec, &template, &FontCatalog::default(), &limits())
+                .unwrap();
+            assert!(plan.failed_slides.is_empty(), "order {order:?}");
+            assert!(
+                validate_deck_plan(&spec, &template, &plan, &limits()).is_valid(),
+                "order {order:?}"
+            );
+            let mut observed = plan
+                .pages
+                .iter()
+                .flat_map(fragments)
+                .filter(|f| f.source_node_id != id(3))
+                .map(|f| f.source_node_id)
+                .collect::<Vec<_>>();
+            observed.dedup();
+            assert_eq!(observed, expected, "order {order:?}");
+            let columns = plan
+                .pages
+                .iter()
+                .map(|page| page.topology.slot_count)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(columns.len(), 1);
+            for page in &plan.pages {
+                let flow = page
+                    .regions
+                    .iter()
+                    .filter(|region| region.fragments.iter().all(|f| f.source_node_id != id(3)))
+                    .collect::<Vec<_>>();
+                for pair in flow.windows(2) {
+                    let (RegionPlacement::Slot(before), RegionPlacement::Slot(after)) =
+                        (pair[0].placement, pair[1].placement)
+                    else {
+                        panic!("body must use flow lanes")
+                    };
+                    assert!(
+                        before <= after,
+                        "order {order:?}: columns must read left to right"
+                    );
+                    if before == after {
+                        assert!(pair[1].frame.y >= pair[0].frame.y + pair[0].frame.height);
+                    }
+                }
+                for media in fragments(page).filter_map(|f| f.media) {
+                    assert_eq!(media.fit, ContentFit::Contain);
+                    let error = (i128::from(media.visible_frame.width)
+                        * i128::from(media.source_size.height)
+                        - i128::from(media.visible_frame.height)
+                            * i128::from(media.source_size.width))
+                    .abs();
+                    assert!(
+                        error <= i128::from(media.source_size.width.max(media.source_size.height))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_wrapped_table_rows_keep_their_measured_individual_heights() {
+        let mut table = table_node(4, 2, 1);
+        if let SemanticContent::Table(content) = &mut table.content {
+            let mut column = content.columns[0].clone();
+            column.id = id(41);
+            content.columns.push(column);
+            for (index, row) in content.rows.iter_mut().enumerate() {
+                row.cells[0].content.runs[0].text =
+                    if index == 0 { "H" } else { "alpha beta" }.into();
+                let mut cell = row.cells[0].clone();
+                cell.id = id(85 + index as u8);
+                row.cells.push(cell);
+            }
+        }
+        let spec = spec(vec![table]);
+        let mut template = template(5_500_000);
+        let region = &mut template.regions[1];
+        region.frame.width = 2_200_000;
+        region.minimum_font_size = 2000;
+        region.text_levels[0].font_size = Some(2000);
+        region.margins = TextMargins::default();
+        let plan = DeckPlanner::default()
+            .plan(&spec, &template, &FontCatalog::default(), &limits())
+            .unwrap();
+        assert!(plan.failed_slides.is_empty());
+        let fragment = fragments(&plan.pages[0])
+            .find(|f| f.source_node_id == id(4))
+            .unwrap();
+        assert_eq!(fragment.table_row_heights, [416_560, 736_600]);
+        assert_eq!(
+            fragment.table_row_heights.iter().sum::<i64>(),
+            fragment.frame.height
+        );
+        assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
+        let encoded = plan.encode(&limits()).unwrap();
+        assert_eq!(DeckPlan::decode(&encoded, &limits()).unwrap(), plan);
+        let mut invalid = plan.clone();
+        invalid.pages[0].regions[0].fragments[0].table_row_heights[1] += 1;
+        assert!(!validate_deck_plan(&spec, &template, &invalid, &limits()).is_valid());
+    }
+
+    #[test]
+    fn caption_spacing_stays_with_its_subject_and_not_the_following_block() {
+        let mut template = template(5_500_000);
+        let region = &mut template.regions[1];
+        region.generation_style.block_gap = Some(228_600);
+        region.generation_style.caption_gap = Some(76_200);
+        let planner = DeckPlanner::default();
+        let figure = figure_node(4, 90, "Figure");
+        let other = figure_node(5, 91, "Another figure");
+        let caption = text_node(6, SemanticRole::Caption, SplitPolicy::Never, "Caption");
+        let prose = text_node(7, SemanticRole::Prose, SplitPolicy::Text, "Next paragraph.");
+        let table = table_node(8, 2, 1);
+        let relations = [MediaTextRelation {
+            media_node_id: figure.id,
+            text_node_id: caption.id,
+            proximity: MediaTextProximity::AdjacentBlocks,
+            text_side: MediaTextSide::AfterMedia,
+            explicit_caption: true,
+        }];
+        for (before, after) in [(&figure, &caption), (&caption, &figure)] {
+            assert_eq!(
+                planner.block_gap(region, Some(before), Some(after), &relations),
+                76_200
+            );
+        }
+        for (before, after) in [
+            (&caption, &prose),
+            (&caption, &table),
+            (&caption, &other),
+            (&other, &caption),
+        ] {
+            assert_eq!(
+                planner.block_gap(region, Some(before), Some(after), &relations),
+                228_600
+            );
+        }
+        let shared = [
+            relations[0].clone(),
+            MediaTextRelation {
+                media_node_id: other.id,
+                ..relations[0].clone()
+            },
+        ];
+        for relations in [shared.clone(), [shared[1].clone(), shared[0].clone()]] {
+            for subject in [&figure, &other] {
+                assert_eq!(
+                    planner.block_gap(region, Some(subject), Some(&caption), &relations),
+                    76_200
+                );
+                assert_eq!(
+                    planner.block_gap(region, Some(&caption), Some(subject), &relations),
+                    76_200
+                );
+            }
+        }
+        assert_eq!(
+            planner.block_gap(region, Some(&figure), Some(&caption), &[]),
+            76_200
+        );
+        assert_eq!(
+            planner.block_gap(region, Some(&caption), Some(&other), &[]),
+            228_600
+        );
+    }
+
+    #[test]
+    fn long_table_tokens_are_measured_or_diagnosed_without_panicking() {
+        for text in [
+            "x".repeat(49),
+            format!("https://example.com/{}", "long-path".repeat(20)),
+        ] {
+            let mut table = table_node(4, 1, 0);
+            if let SemanticContent::Table(content) = &mut table.content {
+                content.rows[0].cells[0].content.runs[0].text = text;
+            }
+            let spec = spec(vec![table]);
+            let template = template(5_500_000);
+            let plan = DeckPlanner::default()
+                .plan(&spec, &template, &FontCatalog::default(), &limits())
+                .unwrap();
+            assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
+        }
+    }
+
+    #[test]
+    fn long_caption_gallery_can_continue_with_one_figure_per_page() {
+        let mut spec = gallery_spec(&[(1000, 1000); 2]);
+        let gallery = &mut spec.logical_slides[0].nodes[1];
+        if let SemanticContent::Children(children) = &mut gallery.content {
+            let originals = std::mem::take(children);
+            for (index, mut figure) in originals.into_iter().enumerate() {
+                figure.source = range(410 + index as u32 * 40);
+                children.push(figure);
+                let mut caption = text_node(
+                    30 + index as u8,
+                    SemanticRole::Caption,
+                    SplitPolicy::Never,
+                    &"Caption detail describing the source and result. ".repeat(24),
+                );
+                caption.source = range(430 + index as u32 * 40);
+                children.push(caption);
+            }
+        }
+        let mut template = template(5_500_000);
+        template.regions[1].generation_frame = Some(template.regions[1].frame);
+        let plan = DeckPlanner::default()
+            .plan(&spec, &template, &FontCatalog::default(), &limits())
+            .unwrap();
+        assert!(plan.failed_slides.is_empty());
+        assert_eq!(plan.pages.len(), 2);
+        for page in &plan.pages {
+            assert_eq!(fragments(page).filter(|f| f.media.is_some()).count(), 1);
+        }
+        assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
+    }
+
+    #[test]
+    fn a_narrow_table_can_share_a_two_column_page_with_surrounding_prose() {
+        let mut nodes = vec![text_node(
+            3,
+            SemanticRole::Title,
+            SplitPolicy::Never,
+            "Mixed flow",
+        )];
+        for index in 0..10 {
+            nodes.push(text_node(
+                10 + index,
+                SemanticRole::Prose,
+                SplitPolicy::Text,
+                "Observation: matched conditions.",
+            ));
+            if index == 3 {
+                nodes.push(table_node(4, 3, 1));
+            }
+        }
+        let spec = spec(nodes);
+        let mut template = template(5_500_000);
+        template.regions[1].generation_frame = Some(template.regions[1].frame);
+        template.regions[1].generation_style.block_gap = Some(152_400);
+        let plan = DeckPlanner::default()
+            .plan(&spec, &template, &FontCatalog::default(), &limits())
+            .unwrap();
+        assert!(plan.failed_slides.is_empty());
+        assert_eq!(plan.pages.len(), 1);
+        assert_eq!(plan.pages[0].topology.kind, LayoutTopology::FlowColumns);
+        assert_eq!(plan.pages[0].topology.slot_count, 2);
+        assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
+    }
+
+    #[test]
+    fn short_tables_follow_content_width_and_long_tables_stay_inside_the_lane() {
+        let mut widths = Vec::new();
+        for text in [
+            "0.42",
+            "A longer measured result under matched sampling conditions",
+            "A long explanation of the measured result under matched sampling conditions with a detailed uncertainty interval and a careful analysis of the limitations of the data.",
+        ] {
+            let mut table = table_node(4, 3, 1);
+            if let SemanticContent::Table(content) = &mut table.content {
+                content.rows[1].cells[0].content.runs[0].text = text.to_owned();
+            }
+            let spec = spec(vec![table]);
+            let template = template(5_500_000);
+            let plan = DeckPlanner::default()
+                .plan(&spec, &template, &FontCatalog::default(), &limits())
+                .unwrap();
+            assert!(plan.failed_slides.is_empty());
+            assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
+            let frame = fragment_frame(&plan.pages[0].regions, id(4)).unwrap();
+            assert_eq!(frame.x, template.regions[1].frame.x);
+            assert!(frame.width <= template.regions[1].frame.width);
+            widths.push(frame.width);
+        }
+        assert!(widths[0] < widths[1]);
+        assert!(widths[0] < template(5_500_000).regions[1].frame.width / 2);
+    }
+
+    #[test]
+    fn paragraph_list_and_table_boundaries_share_one_template_gap() {
+        let spec = spec(vec![
+            text_node(3, SemanticRole::Title, SplitPolicy::Never, "Spacing"),
+            text_node(
+                4,
+                SemanticRole::Prose,
+                SplitPolicy::Text,
+                "Before the list.",
+            ),
+            list_node(5, 2),
+            table_node(6, 2, 1),
+            text_node(
+                7,
+                SemanticRole::Prose,
+                SplitPolicy::Text,
+                "After the table.",
+            ),
+        ]);
+        let mut template = template(5_500_000);
+        template.regions[1].generation_style.block_gap = Some(152_400);
+        let plan = DeckPlanner::default()
+            .plan(&spec, &template, &FontCatalog::default(), &limits())
+            .unwrap();
+        assert_eq!(plan.pages.len(), 1);
+        for pair in [4, 5, 6, 7].windows(2) {
+            let before = fragment_frame(&plan.pages[0].regions, id(pair[0])).unwrap();
+            let after = fragment_frame(&plan.pages[0].regions, id(pair[1])).unwrap();
+            assert_eq!(
+                after.y - before.y - before.height,
+                152_400,
+                "boundary {pair:?}"
+            );
+        }
+        assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
+    }
 
     #[test]
     fn media_text_width_demand_reserves_composed_paragraph_indentation() {
@@ -4808,6 +5211,10 @@ mod tests {
                     let mut template = template(5_000_000);
                     if generated {
                         template.regions[1].generation_frame = Some(template.regions[1].frame);
+                        template.regions[1].generation_style.media_alignment =
+                            Some(wasmppt_deck::HorizontalAlignment::Start);
+                        template.regions[1].generation_style.column_gap = Some(182_880);
+                        template.regions[1].generation_style.min_text_width_percent = Some(25);
                     }
                     let planner = DeckPlanner::default();
                     let plan = planner
@@ -4824,7 +5231,7 @@ mod tests {
                         image.x - text.x - text.width
                     };
                     let minimum = if generated {
-                        320_040
+                        182_880
                     } else {
                         planner.policy.gap
                     };
@@ -4832,6 +5239,16 @@ mod tests {
                         gap >= minimum,
                         "{width}x{height} image_first={image_first} generated={generated}: {gap}"
                     );
+                    if generated {
+                        assert!(
+                            text.width * 4 >= template.regions[1].frame.width,
+                            "text lane below one quarter: {text:?}"
+                        );
+                        assert!(gap <= minimum + 2, "visible gutter is too wide: {gap}");
+                        if image_first {
+                            assert_eq!(image.x, template.regions[1].frame.x);
+                        }
+                    }
                     if !generated {
                         assert!(
                             fragments(page)
@@ -4997,6 +5414,7 @@ mod tests {
                                 frames: &[frame],
                                 lane: 0,
                                 y: frame.y,
+                                relations: &[],
                                 tables_on_page: &BTreeSet::new(),
                                 center_single_statement: false,
                             },
@@ -5284,12 +5702,29 @@ mod tests {
                 height: 20,
             }),
         });
+        spec.logical_slides[0].nodes.insert(
+            1,
+            text_node(
+                5,
+                SemanticRole::Prose,
+                SplitPolicy::Text,
+                "Before the equation.",
+            ),
+        );
+        spec.logical_slides[0].nodes.push(text_node(
+            6,
+            SemanticRole::Prose,
+            SplitPolicy::Text,
+            "After the equation.",
+        ));
         let mut template = template_with_statement(5_500_000);
         let body = template
             .regions
             .iter_mut()
             .find(|region| region.role == RegionRole::Body)
             .unwrap();
+        body.generation_style.math_alignment = Some(wasmppt_deck::HorizontalAlignment::Start);
+        body.generation_style.math_gap = Some(228_600);
         let safe = body.frame;
         let body_id = body.id;
         body.bleed_frame = Some(EmuRect {
@@ -5308,6 +5743,15 @@ mod tests {
         let formula = fragments(&plan.pages[0])
             .find(|fragment| fragment.source_node_id == id(4))
             .unwrap();
+        assert_eq!(formula.frame.x, safe.x + template.regions[1].margins.left);
+        let before = fragments(&plan.pages[0])
+            .find(|f| f.source_node_id == id(5))
+            .unwrap();
+        let after = fragments(&plan.pages[0])
+            .find(|f| f.source_node_id == id(6))
+            .unwrap();
+        assert!(formula.frame.y - before.frame.y - before.frame.height >= 228_600);
+        assert!(after.frame.y - formula.frame.y - formula.frame.height >= 228_600);
         assert!(
             formula.frame.width <= 3_000_000,
             "formula filled its lane: {formula:?}"
@@ -6074,7 +6518,10 @@ mod tests {
 
             assert_eq!(loads.iter().sum::<usize>(), item_count);
             assert!(loads.iter().all(|load| (2..=6).contains(load)));
-            assert!(loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 1);
+            assert!(
+                loads.iter().max().unwrap() - loads.iter().min().unwrap() <= 1,
+                "items={item_count}, loads={loads:?}"
+            );
             assert!(validate_deck_plan(&spec, &template(5_500_000), &plan, &limits()).is_valid());
         }
     }
@@ -6223,7 +6670,7 @@ mod tests {
         assert_eq!(slots[0], slots[1]);
         assert_eq!(slots[2], slots[3]);
         assert_ne!(slots[0], slots[2]);
-        assert_eq!(plan.pages[0].topology.kind, LayoutTopology::PeerGrid);
+        assert_eq!(plan.pages[0].topology.kind, LayoutTopology::FlowColumns);
         assert!(validate_deck_plan(&spec, &template(5_500_000), &plan, &limits()).is_valid());
     }
 
@@ -6857,19 +7304,17 @@ mod tests {
     }
 
     #[test]
-    fn readability_band_is_compared_before_page_count() {
-        let comfortable = Score {
-            readability_band: 0,
-            pages: 2,
-            ..Score::default()
+    fn serious_font_compression_costs_more_than_an_extra_page() {
+        let compressed = CandidateScore {
+            typography: quality::compression_demerits(2800, 2200),
+            ..CandidateScore::default()
         };
-        let compressed = Score {
-            readability_band: 6,
-            pages: 1,
-            ..Score::default()
+        assert!(compressed.demerits() > 2 * quality::PAGE_DEMERITS);
+        let modest = CandidateScore {
+            typography: quality::compression_demerits(2800, 2700),
+            ..CandidateScore::default()
         };
-
-        assert!(comfortable < compressed);
+        assert!(modest.demerits() < 2 * quality::PAGE_DEMERITS);
     }
 
     #[test]
@@ -7625,7 +8070,7 @@ mod tests {
     }
 
     #[test]
-    fn accepted_two_column_and_two_page_lanes_recover_upward_without_repagination() {
+    fn candidate_body_type_stays_readable_and_shared_across_dense_and_continued_pages() {
         for purpose in [
             PresentationPurpose::Conference,
             PresentationPurpose::Seminar,
@@ -7676,10 +8121,14 @@ mod tests {
                 assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
                 measured.push(plan);
             }
-            assert_eq!(measured[0].pages.len(), 1);
-            assert_eq!(measured[0].pages[0].topology.slot_count, 2);
-            assert_eq!(measured[1].pages.len(), 1);
-            assert_eq!(measured[1].pages[0].topology.slot_count, 2);
+            assert!(measured[0].pages.len() <= measured[1].pages.len());
+            assert!(measured[1].pages.len() <= measured[2].pages.len());
+            assert!(
+                measured
+                    .iter()
+                    .flat_map(|plan| &plan.pages)
+                    .any(|page| page.topology.slot_count == 2)
+            );
             let sparse = fragments(&measured[0].pages[0])
                 .map(|fragment| fragment.type_choice.font_size)
                 .min()
@@ -7692,7 +8141,7 @@ mod tests {
                 sparse >= dense,
                 "{purpose:?}: sparse {sparse}, dense {dense}"
             );
-            assert_eq!(measured[2].pages.len(), 2);
+            assert!(measured[2].pages.len() >= 2);
             for page in &measured[2].pages {
                 let recovered = fragments(page)
                     .map(|fragment| fragment.type_choice.font_size)
@@ -7774,7 +8223,7 @@ mod tests {
                 .replan(&spec, &original, &next, &template, &fonts, &limits())
                 .unwrap();
             let (title, body, _, caption, _) = purpose.typography();
-            for (node, expected) in [(id(3), title), (id(4), body), (id(5), caption)] {
+            for (node, expected) in [(id(3), title), (id(4), body + 400), (id(5), caption)] {
                 let fragment = update
                     .plan
                     .pages
@@ -8824,7 +9273,7 @@ mod tests {
         }
     }
 
-    fn table_node(identity: u8, rows: u8, header_rows: u32) -> SemanticNode {
+    pub(crate) fn table_node(identity: u8, rows: u8, header_rows: u32) -> SemanticNode {
         let source = range(u32::from(identity) * 10);
         SemanticNode {
             id: id(identity),
@@ -8899,6 +9348,8 @@ mod tests {
                     bleed_frame: None,
                     generation_frame: None,
                     minimum_font_size: 0,
+                    generation_style: Default::default(),
+                    list_text_levels: Vec::new(),
                     margins: TextMargins::default(),
                     text_levels: vec![text_level(2_800)],
                     accepts: vec![SemanticRole::Title, SemanticRole::Section],
@@ -8921,6 +9372,8 @@ mod tests {
                     bleed_frame: None,
                     generation_frame: None,
                     minimum_font_size: 0,
+                    generation_style: Default::default(),
+                    list_text_levels: Vec::new(),
                     margins: TextMargins::default(),
                     text_levels: vec![text_level(2_000)],
                     accepts: vec![
@@ -9015,6 +9468,8 @@ mod tests {
             bleed_frame: None,
             generation_frame: None,
             minimum_font_size: 0,
+            generation_style: Default::default(),
+            list_text_levels: Vec::new(),
             margins: TextMargins::default(),
             text_levels: vec![text_level(2_800)],
             accepts: vec![

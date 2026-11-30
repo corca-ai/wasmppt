@@ -15,9 +15,10 @@ use std::{
 use sha2::{Digest, Sha256};
 use wasmppt_deck::{
     DeckDiagnostic, DeckDiagnosticCode, DeckTemplatePlan, DiagnosticSeverity, EmuRect, EmuSize,
-    PlaceholderIdentity, RegionRole, SemanticRole, SourceRange, StableId, TemplateAsset,
-    TemplateAssetKind, TemplateLayout, TemplateLayoutCapability, TemplateTextColor,
-    TemplateTextLevel, TemplateTheme, TextMargins, ThemeColor, ThemeFontSet,
+    GenerationStyle, HorizontalAlignment, PlaceholderIdentity, RegionRole, SemanticRole,
+    SourceRange, StableId, TemplateAsset, TemplateAssetKind, TemplateLayout,
+    TemplateLayoutCapability, TemplateTextColor, TemplateTextLevel, TemplateTheme, TextMargins,
+    ThemeColor, ThemeFontSet,
 };
 use wasmppt_opc::{
     DiagnosticCode as OpcDiagnosticCode, MemorySource, PackageGraph, PackageLimits, PartId,
@@ -321,6 +322,34 @@ fn report_layout_geometry(
             if region.generation_frame.is_some_and(|frame| {
                 !rect_within_page(frame, page_size) || !region.frame.is_within(frame)
             }) || region.minimum_font_size > 40_000
+                || [
+                    region.generation_style.body_font_size,
+                    region.generation_style.table_font_size,
+                    region.generation_style.caption_font_size,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|size| size == 0 || size > 40_000)
+                || region.role == RegionRole::Body
+                    && region
+                        .generation_style
+                        .body_font_size
+                        .is_some_and(|size| size < region.minimum_font_size)
+                || [
+                    region.generation_style.block_gap,
+                    region.generation_style.caption_gap,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|gap| gap < 0 || gap > page_size.height)
+                || region
+                    .generation_style
+                    .column_gap
+                    .is_some_and(|gap| gap < 0 || gap > page_size.width)
+                || region
+                    .generation_style
+                    .math_gap
+                    .is_some_and(|gap| gap < 0 || gap > page_size.height)
             {
                 diagnostics.push(diagnostic(DeckDiagnosticCode::TEMPLATE_INVALID_PLACEHOLDER,
                     "generation bounds must contain the preferred frame and remain on the slide; minimum type must be bounded".to_owned(), None));
@@ -546,10 +575,21 @@ impl LayoutCompiler<'_> {
             let inherited_styles = inherited
                 .map(|value| value.text_levels.as_slice())
                 .unwrap_or(&[]);
-            let text_levels = merge_text_levels(
+            let mut text_levels = merge_text_levels(
                 &merge_text_levels(category_styles, inherited_styles),
                 &placeholder.text_levels,
             );
+            let list_text_levels = text_levels.clone();
+            if let Some(style) = text_levels.first_mut() {
+                style.margin_left = placeholder
+                    .paragraph_margin_left
+                    .or_else(|| inherited.and_then(|value| value.paragraph_margin_left))
+                    .or(style.margin_left);
+                style.indent = placeholder
+                    .paragraph_indent
+                    .or_else(|| inherited.and_then(|value| value.paragraph_indent))
+                    .or(style.indent);
+            }
             let margins = placeholder
                 .margins
                 .merge(inherited.map(|value| value.margins).unwrap_or_default())
@@ -576,8 +616,10 @@ impl LayoutCompiler<'_> {
                 },
                 generation_frame: placeholder.generation_frame,
                 minimum_font_size: placeholder.minimum_font_size,
+                generation_style: placeholder.generation_style,
                 margins,
                 text_levels,
+                list_text_levels,
                 accepts: accepted_roles(region_role),
                 required: true,
             });
@@ -809,8 +851,11 @@ struct PlaceholderFacts {
     margins: PartialMargins,
     generation_frame: Option<EmuRect>,
     minimum_font_size: u32,
+    generation_style: GenerationStyle,
     invalid_generation: bool,
     text_levels: Vec<TemplateTextLevel>,
+    paragraph_margin_left: Option<i64>,
+    paragraph_indent: Option<i64>,
     source: SourceRange,
 }
 
@@ -842,9 +887,34 @@ fn placeholder_facts(
                 .count();
             let invalid_generation = generation_count > 1
                 || generation.is_some_and(|element| {
-                    ["x", "y", "cx", "cy"]
+                    attr(element, "minTextWidthPercent").is_some_and(|value| {
+                        value
+                            .parse::<u32>()
+                            .ok()
+                            .is_none_or(|percent| !(1..100).contains(&percent))
+                    }) || ["bodyFontSize", "tableFontSize", "captionFontSize"]
                         .iter()
-                        .any(|name| parse_i64(element, name).is_none())
+                        .any(|name| {
+                            attr(element, name).is_some_and(|value| {
+                                value
+                                    .parse::<u32>()
+                                    .ok()
+                                    .is_none_or(|size| size == 0 || size > 40_000)
+                            })
+                        })
+                        || ["columnGap", "mathGap", "blockGap", "captionGap"]
+                            .iter()
+                            .any(|name| {
+                                attr(element, name).is_some()
+                                    && parse_i64(element, name).is_none_or(|gap| gap < 0)
+                            })
+                        || ["mediaAlign", "mathAlign"].iter().any(|name| {
+                            attr(element, name)
+                                .is_some_and(|value| parse_alignment(value).is_none())
+                        })
+                        || ["x", "y", "cx", "cy"]
+                            .iter()
+                            .any(|name| parse_i64(element, name).is_none())
                         || attr(element, "minFontSize")
                             .and_then(|value| value.parse::<u32>().ok())
                             .is_none_or(|size| size == 0 || size > 40_000)
@@ -863,14 +933,47 @@ fn placeholder_facts(
                     .and_then(|element| attr(element, "minFontSize"))
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(0),
+                generation_style: generation.map_or_else(GenerationStyle::default, |element| {
+                    GenerationStyle {
+                        media_alignment: attr(element, "mediaAlign").and_then(parse_alignment),
+                        math_alignment: attr(element, "mathAlign").and_then(parse_alignment),
+                        column_gap: parse_i64(element, "columnGap"),
+                        math_gap: parse_i64(element, "mathGap"),
+                        block_gap: parse_i64(element, "blockGap"),
+                        caption_gap: parse_i64(element, "captionGap"),
+                        body_font_size: attr(element, "bodyFontSize")
+                            .and_then(|value| value.parse().ok()),
+                        table_font_size: attr(element, "tableFontSize")
+                            .and_then(|value| value.parse().ok()),
+                        caption_font_size: attr(element, "captionFontSize")
+                            .and_then(|value| value.parse().ok()),
+                        min_text_width_percent: attr(element, "minTextWidthPercent")
+                            .and_then(|value| value.parse().ok()),
+                    }
+                }),
                 identity,
                 frame: parse_frame(elements, shape),
                 margins: parse_margins(elements, shape),
                 text_levels: parse_text_levels(elements, shape, theme, color_mapping),
+                paragraph_margin_left: elements
+                    .first_descendant(shape, "pPr")
+                    .and_then(|element| parse_i64(element, "marL")),
+                paragraph_indent: elements
+                    .first_descendant(shape, "pPr")
+                    .and_then(|element| parse_i64(element, "indent")),
                 source: part_source(part, shape),
             })
         })
         .collect()
+}
+
+fn parse_alignment(value: &str) -> Option<HorizontalAlignment> {
+    match value {
+        "start" => Some(HorizontalAlignment::Start),
+        "center" => Some(HorizontalAlignment::Center),
+        "end" => Some(HorizontalAlignment::End),
+        _ => None,
+    }
 }
 
 fn shape_elements(elements: &Elements) -> impl Iterator<Item = &Element> {
@@ -961,6 +1064,16 @@ fn parse_text_levels(
             italic: attr(run, "i").and_then(parse_bool),
             margin_left: parse_i64(element, "marL"),
             indent: parse_i64(element, "indent"),
+            line_spacing_percent: elements
+                .first_descendant(element, "lnSpc")
+                .and_then(|spacing| elements.first_descendant(spacing, "spcPct"))
+                .and_then(|spacing| attr(spacing, "val"))
+                .and_then(|value| value.parse().ok()),
+            space_after_points: elements
+                .first_descendant(element, "spcAft")
+                .and_then(|spacing| elements.first_descendant(spacing, "spcPts"))
+                .and_then(|spacing| attr(spacing, "val"))
+                .and_then(|value| value.parse().ok()),
             ..TemplateTextLevel::default()
         };
         for child in elements.descendants(run) {
@@ -1122,6 +1235,8 @@ fn merge_text_levels(
         current.italic = next.italic.or(current.italic);
         current.margin_left = next.margin_left.or(current.margin_left);
         current.indent = next.indent.or(current.indent);
+        current.space_after_points = next.space_after_points.or(current.space_after_points);
+        current.line_spacing_percent = next.line_spacing_percent.or(current.line_spacing_percent);
     }
     merged.into_values().collect()
 }

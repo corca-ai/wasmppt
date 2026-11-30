@@ -630,8 +630,77 @@ fn rejects_an_exact_embedded_package_relationship() {
 }
 
 #[test]
+fn ordinary_paragraph_overrides_do_not_erase_authored_list_indentation() {
+    let body = placeholder(22, "body", 4, true, "List")
+        .replace(
+            "<a:lvl1pPr",
+            "<a:lvl1pPr marL=\"320040\" indent=\"-320040\"",
+        )
+        .replace(
+            "</a:lstStyle>",
+            "</a:lstStyle><a:p><a:pPr marL=\"0\" indent=\"0\"/></a:p>",
+        );
+    let compiled = ThemeTemplateCompiler::default()
+        .compile(starter_with_content(
+            "List",
+            vec![],
+            Some(vec![placeholder(21, "title", 3, false, "List"), body]),
+        ))
+        .unwrap();
+    assert!(compiled.cacheable, "{:?}", compiled.plan.diagnostics);
+    let body = compiled
+        .plan
+        .regions
+        .iter()
+        .find(|r| r.placeholder.index == 4)
+        .unwrap();
+    assert_eq!(
+        wasmppt_deck::paragraph_indentation(body.text_levels.first(), 0, false),
+        (0, 0)
+    );
+    assert_eq!(
+        wasmppt_deck::list_paragraph_indentation(body, 0, true),
+        (320040, -320040)
+    );
+    assert_eq!(
+        wasmppt_deck::list_paragraph_indentation(body, 0, false),
+        (320040, 0)
+    );
+}
+
+#[test]
+fn authored_percentage_line_spacing_survives_template_compilation_and_encoding() {
+    let title = placeholder(21, "title", 3, true, "Spacing").replace(
+        "<a:defRPr",
+        "<a:lnSpc><a:spcPct val=\"105000\"/></a:lnSpc><a:spcAft><a:spcPts val=\"600\"/></a:spcAft><a:defRPr",
+    );
+    let compiled = ThemeTemplateCompiler::default()
+        .compile(starter_with_content(
+            "Spacing",
+            vec![],
+            Some(vec![title, placeholder(22, "body", 4, true, "Spacing")]),
+        ))
+        .unwrap();
+    assert!(compiled.cacheable, "{:?}", compiled.plan.diagnostics);
+    let region = compiled
+        .plan
+        .regions
+        .iter()
+        .find(|region| region.placeholder.index == 3)
+        .unwrap();
+    assert_eq!(region.text_levels[0].line_spacing_percent, Some(105000));
+    assert_eq!(region.text_levels[0].space_after_points, Some(600));
+    let limits = wasmppt_deck::DeckLimits::default();
+    assert_eq!(
+        wasmppt_deck::DeckTemplatePlan::decode(&compiled.plan.encode(&limits).unwrap(), &limits)
+            .unwrap(),
+        compiled.plan
+    );
+}
+
+#[test]
 fn generation_metadata_has_explicit_bounds_and_type_minimums() {
-    let extension = r#"<p:extLst><p:ext uri="urn:wasmppt:deck:generation:1"><w:region xmlns:w="urn:wasmppt:deck:generation:1" x="500000" y="200000" cx="9000000" cy="4800000" minFontSize="2400"/></p:ext></p:extLst>"#;
+    let extension = r#"<p:extLst><p:ext uri="urn:wasmppt:deck:generation:1"><w:region xmlns:w="urn:wasmppt:deck:generation:1" x="500000" y="200000" cx="9000000" cy="4800000" minFontSize="2400" mediaAlign="start" mathAlign="end" columnGap="182880" mathGap="228600" blockGap="152400" captionGap="76200" minTextWidthPercent="25" bodyFontSize="2800" tableFontSize="2400" captionFontSize="1800"/></p:ext></p:extLst>"#;
     let title = placeholder(21, "title", 3, false, "Generation")
         .replace("</p:nvPr>", &format!("{extension}</p:nvPr>"));
     let bytes = starter_with_content(
@@ -647,6 +716,29 @@ fn generation_metadata_has_explicit_bounds_and_type_minimums() {
         .iter()
         .find(|region| region.placeholder.index == 3)
         .unwrap();
+    assert_eq!(
+        title.generation_style,
+        wasmppt_deck::GenerationStyle {
+            body_font_size: Some(2800),
+            table_font_size: Some(2400),
+            caption_font_size: Some(1800),
+            media_alignment: Some(wasmppt_deck::HorizontalAlignment::Start),
+            math_alignment: Some(wasmppt_deck::HorizontalAlignment::End),
+            column_gap: Some(182880),
+            math_gap: Some(228600),
+            block_gap: Some(152400),
+            caption_gap: Some(76200),
+            min_text_width_percent: Some(25),
+        }
+    );
+    let encoded = compiled
+        .plan
+        .encode(&wasmppt_deck::DeckLimits::default())
+        .unwrap();
+    let decoded =
+        wasmppt_deck::DeckTemplatePlan::decode(&encoded, &wasmppt_deck::DeckLimits::default())
+            .unwrap();
+    assert_eq!(decoded.regions, compiled.plan.regions);
     assert_eq!(title.minimum_font_size, 2400);
     assert_eq!(title.generation_frame.unwrap().height, 4800000);
 }
@@ -654,6 +746,14 @@ fn generation_metadata_has_explicit_bounds_and_type_minimums() {
 #[test]
 fn malformed_generation_metadata_cannot_silently_become_a_fixed_template() {
     for attrs in [
+        r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="2400" captionFontSize="invalid""#,
+        r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="2400" tableFontSize="40001""#,
+        r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="2400" bodyFontSize="0""#,
+        r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="2400" minTextWidthPercent="100""#,
+        r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="2400" minTextWidthPercent="oops""#,
+        r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="2400" mediaAlign="invalid""#,
+        r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="2400" columnGap="-1""#,
+        r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="2400" mathGap="999999999""#,
         r#"x="0" y="0" cx="1" minFontSize="2400""#,
         r#"x="0" y="0" cx="999999999" cy="999999999" minFontSize="2400""#,
         r#"x="0" y="0" cx="9000000" cy="4800000" minFontSize="invalid""#,

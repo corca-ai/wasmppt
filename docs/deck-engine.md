@@ -146,7 +146,7 @@ The [binary codecs](../crates/wasmppt-deck/src/wire.rs) implement these little-e
 | Magic | Version | Value |
 | --- | ---: | --- |
 | `WDSF` | 6 | `DeckSpec`, document layout options, SVG fallback references, source relations, and binary resources |
-| `WDTP` | 5 | `DeckTemplatePlan` |
+| `WDTP` | 6 | `DeckTemplatePlan` |
 | `WDPL` | 5 | `DeckPlan` |
 
 Vectors and strings are length-prefixed. Media remains raw bytes rather than JSON or
@@ -157,7 +157,7 @@ and fragment limits before allocating the declared content.
 
 `DeckLimitCode` values are append-only and identify each bounded dimension. Callers may
 tighten `DeckLimits` for a host but MUST NOT turn a limit failure into partial content.
-Checked-in hexadecimal fixtures pin WDSF v6, WDTP v5, and WDPL v5. Older semantic-plan
+Checked-in hexadecimal fixtures pin WDSF v6, WDTP v6, and WDPL v6. Older semantic-plan
 payloads are intentionally unsupported because the planner boundary is replaced atomically.
 
 ## Verification

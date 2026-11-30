@@ -34,6 +34,7 @@ struct SlideWriter<'a> {
     next_shape_id: u32,
     next_relationship_id: u32,
     parts: Vec<ComposedPart>,
+    table_header_rules: Vec<(EmuRect, u32)>,
     nodes: &'a BTreeMap<StableId, &'a SemanticNode>,
     media: &'a BTreeMap<PreparedMediaKey, PreparedMedia>,
     theme: &'a TemplateTheme,
@@ -75,6 +76,7 @@ pub(crate) fn compose_slide(
         next_shape_id: 2,
         next_relationship_id: 2,
         parts: Vec::new(),
+        table_header_rules: Vec::new(),
         nodes,
         media,
         theme,
@@ -159,6 +161,8 @@ pub(crate) fn compose_slide(
             }
         }
     }
+    // Append decorations after source-owned shapes to preserve their stable shape IDs.
+    writer.write_table_header_rules()?;
     writer
         .xml
         .push_str("</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>");
@@ -374,6 +378,8 @@ impl SlideWriter<'_> {
                         }],
                         level: 0,
                         bullet: Bullet::None,
+                        list: false,
+                        item_end: false,
                         alignment: None,
                     })
                     .collect::<Vec<_>>();
@@ -523,18 +529,41 @@ impl SlideWriter<'_> {
             frame.height,
             u8::from(header_count > 0)
         ));
-        let column_widths = table_column_lengths(table, &rows, frame.width)?;
+        let column_widths =
+            wasmppt_deck::table_column_widths(table, frame.width).ok_or_else(|| {
+                ComposeError::new(
+                    ComposeErrorCode::InvalidContract,
+                    "table column frame is too narrow",
+                )
+            })?;
         for width in &column_widths {
             self.xml.push_str(&format!("<a:gridCol w=\"{width}\"/>"));
         }
         self.xml.push_str("</a:tblGrid>");
-        let row_heights = table_row_lengths(&rows, &column_widths, frame.height)?;
-        let surface = theme_rgb(self.theme, "lt1", 0x00ff_ffff);
-        let alternate_surface = mix_rgb(theme_rgb(self.theme, "lt2", 0x00e7_e6e6), surface, 50);
-        let text = theme_rgb(self.theme, "dk1", 0x0017_2033);
-        let accent = theme_rgb(self.theme, "accent1", 0x0044_72c4);
-        let header_fill = mix_rgb(accent, surface, 14);
-        let border = mix_rgb(text, surface, 18);
+        let row_heights = if fragment.table_row_heights.is_empty() {
+            table_row_lengths(&rows, &column_widths, frame.height)?
+        } else {
+            fragment.table_row_heights.clone()
+        };
+        let surface = grayscale_rgb(theme_rgb(self.theme, "lt1", 0x00ff_ffff));
+        let text = grayscale_rgb(theme_rgb(self.theme, "dk1", 0x0017_2033));
+        let alternate_surface = mix_rgb(text, surface, 2);
+        let header_fill = surface;
+        let visible_headers = if start == 0 {
+            header_count.min(selected.len())
+        } else {
+            repeated
+        };
+        let mut rule_positions = vec![frame.y + frame.height];
+        if visible_headers > 0 && visible_headers < rows.len() {
+            rule_positions.push(frame.y + row_heights.iter().take(visible_headers).sum::<i64>());
+        }
+        for y in rule_positions {
+            for segment in table_rule_segments(frame, &column_widths, y) {
+                self.table_header_rules.push((segment, 0x000000));
+            }
+        }
+
         let mut body_style = region.text_levels.first().cloned().unwrap_or_default();
         body_style.color = Some(TemplateTextColor {
             scheme: None,
@@ -543,8 +572,6 @@ impl SlideWriter<'_> {
         body_style.bold = Some(false);
         body_style.margin_left = Some(0);
         body_style.indent = Some(0);
-        let mut header_style = body_style.clone();
-        header_style.bold = Some(true);
         for (rendered_index, (row, height)) in rows.iter().zip(row_heights).enumerate() {
             let source_index = if rendered_index < repeated {
                 rendered_index
@@ -560,11 +587,15 @@ impl SlideWriter<'_> {
                     .aligned(table.columns[column_index].alignment);
                 self.paragraph(
                     &paragraph,
-                    Some(if header { &header_style } else { &body_style }),
-                    Some(fragment.type_choice.font_size),
+                    Some(&body_style),
+                    None,
+                    Some(wasmppt_deck::table_row_font_size(
+                        fragment.type_choice.font_size,
+                        header,
+                    )),
                     false,
                 )?;
-                self.xml.push_str("</a:txBody><a:tcPr anchor=\"ctr\" marL=\"137160\" marR=\"137160\" marT=\"91440\" marB=\"91440\">");
+                self.xml.push_str("</a:txBody><a:tcPr anchor=\"ctr\" marL=\"114300\" marR=\"114300\" marT=\"63500\" marB=\"63500\">");
                 let fill = if header {
                     header_fill
                 } else if rendered_index % 2 == 1 {
@@ -574,7 +605,8 @@ impl SlideWriter<'_> {
                 };
                 // CT_TableCellProperties requires border lines before its fill choice.
                 for side in ["L", "R", "T", "B"] {
-                    self.xml.push_str(&format!("<a:ln{side} w=\"6350\"><a:solidFill><a:srgbClr val=\"{border:06X}\"/></a:solidFill><a:prstDash val=\"solid\"/></a:ln{side}>"));
+                    self.xml
+                        .push_str(&format!("<a:ln{side}><a:noFill/></a:ln{side}>"));
                 }
                 self.xml.push_str(&format!(
                     "<a:solidFill><a:srgbClr val=\"{fill:06X}\"/></a:solidFill>"
@@ -585,6 +617,17 @@ impl SlideWriter<'_> {
         }
         self.xml
             .push_str("</a:tbl></a:graphicData></a:graphic></p:graphicFrame>");
+        Ok(())
+    }
+
+    fn write_table_header_rules(&mut self) -> Result<(), ComposeError> {
+        for (frame, color) in std::mem::take(&mut self.table_header_rules) {
+            let shape_id = self.take_shape_id()?;
+            self.xml.push_str(&format!(
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"{shape_id}\" name=\"Table header separator {shape_id}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"0\"/></a:xfrm><a:prstGeom prst=\"line\"><a:avLst/></a:prstGeom><a:noFill/><a:ln w=\"6350\" cap=\"flat\"><a:solidFill><a:srgbClr val=\"{color:06X}\"/></a:solidFill><a:prstDash val=\"solid\"/></a:ln></p:spPr></p:sp>",
+                frame.x, frame.y, frame.width,
+            ));
+        }
         Ok(())
     }
 
@@ -687,7 +730,7 @@ impl SlideWriter<'_> {
         ));
         self.xml.push_str("</a:lstStyle>");
         for paragraph in paragraphs {
-            self.paragraph(paragraph, style, requested_font_size, compact)?;
+            self.paragraph(paragraph, style, region, requested_font_size, compact)?;
         }
         self.xml.push_str("</p:txBody></p:sp>");
         Ok(())
@@ -697,11 +740,24 @@ impl SlideWriter<'_> {
         &mut self,
         paragraph: &Paragraph,
         style: Option<&TemplateTextLevel>,
+        region: Option<&TemplateRegion>,
         requested: Option<u32>,
         compact: bool,
     ) -> Result<(), ComposeError> {
         let level = paragraph.level.min(8);
-        let (margin, indent) = wasmppt_deck::paragraph_indentation(style, level, compact);
+        let (margin, indent) = if paragraph.list && !compact {
+            region
+                .map(|region| {
+                    wasmppt_deck::list_paragraph_indentation(
+                        region,
+                        level,
+                        !matches!(paragraph.bullet, Bullet::None),
+                    )
+                })
+                .unwrap_or_else(|| wasmppt_deck::paragraph_indentation(style, level, compact))
+        } else {
+            wasmppt_deck::paragraph_indentation(style, level, compact)
+        };
         let alignment = paragraph.alignment.map_or("", |alignment| match alignment {
             TableColumnAlignment::Start => " algn=\"l\"",
             TableColumnAlignment::Center => " algn=\"ctr\"",
@@ -710,6 +766,20 @@ impl SlideWriter<'_> {
         self.xml.push_str(&format!(
             "<a:p><a:pPr lvl=\"{level}\" marL=\"{margin}\" indent=\"{indent}\"{alignment}>"
         ));
+        if let Some(spacing) = style.and_then(|style| style.line_spacing_percent) {
+            self.xml
+                .push_str(&format!("<a:lnSpc><a:spcPct val=\"{spacing}\"/></a:lnSpc>"));
+        }
+        if paragraph.list && paragraph.item_end {
+            if let Some(region) = region {
+                let spacing = wasmppt_deck::list_item_space_after(region, level);
+                if spacing > 0 {
+                    self.xml.push_str(&format!(
+                        "<a:spcAft><a:spcPts val=\"{spacing}\"/></a:spcAft>"
+                    ));
+                }
+            }
+        }
         match paragraph.bullet {
             Bullet::None => self.xml.push_str("<a:buNone/>"),
             Bullet::Unordered => self.xml.push_str("<a:buChar char=\"•\"/>"),
@@ -940,6 +1010,8 @@ struct Paragraph {
     runs: Vec<RichTextRun>,
     level: u8,
     bullet: Bullet,
+    list: bool,
+    item_end: bool,
     alignment: Option<TableColumnAlignment>,
 }
 
@@ -949,6 +1021,8 @@ impl Paragraph {
             runs,
             level,
             bullet: Bullet::None,
+            list: false,
+            item_end: false,
             alignment: None,
         }
     }
@@ -1069,6 +1143,9 @@ fn list_paragraphs(
         0,
         &mut output,
     );
+    if let Some(last) = output.last_mut() {
+        last.item_end = false;
+    }
     Ok(output)
 }
 
@@ -1084,6 +1161,8 @@ fn append_list(
         if item.blocks.is_empty() {
             output.push(Paragraph {
                 runs: vec![],
+                list: true,
+                item_end: false,
                 level,
                 bullet: if ordered {
                     Bullet::Ordered(start.saturating_add(index as u32))
@@ -1113,6 +1192,8 @@ fn append_list(
             for runs in runs {
                 output.push(Paragraph {
                     runs,
+                    list: true,
+                    item_end: false,
                     level,
                     bullet: if first {
                         if ordered {
@@ -1129,6 +1210,9 @@ fn append_list(
             }
         }
 
+        if let Some(last) = output.last_mut() {
+            last.item_end = true;
+        }
         for child in &item.children {
             append_list(
                 &child.items,
@@ -1179,40 +1263,6 @@ fn role_name(node: &SemanticNode) -> &'static str {
         }
         _ => "Content",
     }
-}
-
-fn table_column_lengths(
-    table: &TableContent,
-    rows: &[&wasmppt_deck::TableRow],
-    total: i64,
-) -> Result<Vec<i64>, ComposeError> {
-    let mut weights = vec![4u64; table.columns.len()];
-    for row in rows {
-        for (index, cell) in row.cells.iter().enumerate() {
-            let text = cell.content.plain_text();
-            let longest_word = text
-                .split_whitespace()
-                .map(|word| word.chars().count())
-                .max()
-                .unwrap_or(1);
-            let preferred = u64::try_from(text.chars().count().clamp(longest_word, 48).max(4))
-                .unwrap_or(u64::MAX);
-            let alignment_weight = match table.columns[index].alignment {
-                TableColumnAlignment::Start => 10,
-                TableColumnAlignment::Center => 11,
-                TableColumnAlignment::End => 12,
-            };
-            weights[index] = weights[index].max(preferred.saturating_mul(alignment_weight) / 10);
-        }
-    }
-    // A wide table keeps its leading key column comfortably identifiable while all columns remain
-    // part of the same native table rather than becoming horizontally duplicated fragments.
-    if weights.len() >= 6 {
-        let other_count = u64::try_from(weights.len() - 1).unwrap_or(u64::MAX);
-        let other_average = weights.iter().skip(1).sum::<u64>() / other_count;
-        weights[0] = weights[0].max(other_average.saturating_mul(3) / 2);
-    }
-    weighted_lengths(total, &weights)
 }
 
 fn table_row_lengths(
@@ -1295,6 +1345,12 @@ fn theme_rgb(theme: &TemplateTheme, slot: &str, fallback: u32) -> u32 {
         .map_or(fallback, |color| color.rgb & 0x00ff_ffff)
 }
 
+fn grayscale_rgb(rgb: u32) -> u32 {
+    let gray =
+        (((rgb >> 16) & 0xff) * 299 + ((rgb >> 8) & 0xff) * 587 + (rgb & 0xff) * 114 + 500) / 1_000;
+    (gray << 16) | (gray << 8) | gray
+}
+
 fn mix_rgb(foreground: u32, background: u32, foreground_percent: u32) -> u32 {
     let foreground_percent = foreground_percent.min(100);
     let background_percent = 100 - foreground_percent;
@@ -1321,6 +1377,27 @@ const fn chart_kind(kind: ChartKind) -> EditableChartKind {
     }
 }
 
+fn table_rule_segments(frame: EmuRect, widths: &[i64], y: i64) -> Vec<EmuRect> {
+    let mut x = frame.x;
+    widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| {
+            let inset = 114_300.min(width.saturating_sub(1) / 4);
+            let left = if index == 0 { 0 } else { inset };
+            let right = if index + 1 == widths.len() { 0 } else { inset };
+            let segment = EmuRect {
+                x: x + left,
+                y,
+                width: width - left - right,
+                height: 0,
+            };
+            x += width;
+            segment
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,6 +1414,25 @@ mod tests {
             split: wasmppt_deck::SplitPolicy::Never,
             content,
         }
+    }
+
+    #[test]
+    fn table_rules_reach_outer_guides_and_break_only_between_columns() {
+        let frame = EmuRect {
+            x: 600_000,
+            y: 100_000,
+            width: 3_000_000,
+            height: 800_000,
+        };
+        let segments = table_rule_segments(frame, &[1_000_000; 3], frame.y + frame.height);
+        assert_eq!(segments[0].x, frame.x);
+        assert_eq!(segments[2].x + segments[2].width, frame.x + frame.width);
+        for pair in segments.windows(2) {
+            assert_eq!(pair[1].x - pair[0].x - pair[0].width, 228_600);
+        }
+        let single = table_rule_segments(frame, &[frame.width], frame.y);
+        assert_eq!(single[0].x, frame.x);
+        assert_eq!(single[0].width, frame.width);
     }
 
     #[test]
@@ -1415,6 +1511,7 @@ mod tests {
             next_shape_id: 2,
             next_relationship_id: 2,
             parts: Vec::new(),
+            table_header_rules: Vec::new(),
             nodes: &nodes,
             media: &media,
             theme: &theme,
@@ -1490,6 +1587,7 @@ mod tests {
             next_shape_id: 2,
             next_relationship_id: 2,
             parts: Vec::new(),
+            table_header_rules: Vec::new(),
             nodes: &nodes,
             media: &media,
             theme: &theme,
@@ -1512,6 +1610,8 @@ mod tests {
             bleed_frame: None,
             generation_frame: None,
             minimum_font_size: 0,
+            generation_style: Default::default(),
+            list_text_levels: Vec::new(),
             margins: Default::default(),
             text_levels: vec![TemplateTextLevel::default()],
             accepts: vec![role],
@@ -1520,6 +1620,7 @@ mod tests {
         let choice = wasmppt_deck::TypeChoice { font_size: 2_000 };
         let fragments = [
             PlannedFragment {
+                table_row_heights: Vec::new(),
                 id: StableId::from_bytes([20; 16]),
                 source_node_id: first.id,
                 slice: FragmentSlice::Whole,
@@ -1534,6 +1635,7 @@ mod tests {
                 repeat_table_header_rows: 0,
             },
             PlannedFragment {
+                table_row_heights: Vec::new(),
                 id: StableId::from_bytes([21; 16]),
                 source_node_id: second.id,
                 slice: FragmentSlice::Whole,

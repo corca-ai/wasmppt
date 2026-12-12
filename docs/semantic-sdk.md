@@ -232,7 +232,7 @@ host gate and checks concurrent paint publication, hit mapping and selected offl
 
 ## Partial revisions
 
-A recoverable `plan-atomic-overflow` accepts an immutable snapshot containing
+A slide-local `plan-atomic-overflow` or `plan-missing-layout` accepts an immutable snapshot containing
 ready physical `pages`, source-mapped diagnostics, and `failedSlides` entries
 with `logicalSlideKey` and `hidden`. Hosts merge that inventory with their
 ordered input to show an error card at the authored slide position. Error cards

@@ -235,38 +235,7 @@ impl DeckPlanner {
         contract_limits: &DeckLimits,
         inline_measurer: Option<&InlineTextMeasurer<'_>>,
     ) -> Result<(DeckPlan, PlannerMetrics), PlanError> {
-        let font_bytes = fonts
-            .faces
-            .iter()
-            .map(|face| face.bytes.len())
-            .try_fold(0usize, usize::checked_add);
-        if fonts.faces.len() > self.policy.limits.max_font_faces
-            || font_bytes.is_none_or(|bytes| bytes > self.policy.limits.max_font_bytes)
-        {
-            return Err(error(
-                DeckDiagnosticCode::PLAN_WORK_LIMIT,
-                "font catalog exceeds the configured planning bound",
-                None,
-            ));
-        }
-        let spec_report = validate_deck_spec(spec, contract_limits);
-        if !spec_report.is_valid() {
-            return Err(PlanError {
-                code: DeckDiagnosticCode::INVALID_SEMANTIC_CONTENT,
-                diagnostics: spec_report.diagnostics,
-            });
-        }
-        if template
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
-        {
-            return Err(error(
-                DeckDiagnosticCode::PLAN_MISSING_LAYOUT,
-                "cannot plan with an invalid template profile",
-                None,
-            ));
-        }
+        validate_planning_inputs(spec, template, fonts, contract_limits, &self.policy)?;
 
         let mut diagnostics = Vec::new();
         let mut pages = Vec::new();
@@ -275,21 +244,13 @@ impl DeckPlanner {
         measurer.inline_measurer = inline_measurer;
         measurer.inline_theme = Some(&template.theme);
         for slide in &spec.logical_slides {
-            let layout = select_layout(slide, template).ok_or_else(|| {
-                error(
-                    DeckDiagnosticCode::PLAN_MISSING_LAYOUT,
-                    "template has no compatible layout for a logical slide",
-                    Some(slide.id),
-                )
-            })?;
-            match self.plan_slide(slide, layout, template, &mut measurer, &mut diagnostics) {
-                Ok(mut planned) => pages.append(&mut planned),
-                Err(failure) if failure.code == DeckDiagnosticCode::PLAN_ATOMIC_OVERFLOW => {
-                    failed_slides.push(slide.id);
-                    diagnostics.extend(failure.diagnostics);
-                }
-                Err(failure) => return Err(failure),
-            }
+            pages.extend(self.plan_or_isolate(
+                slide,
+                template,
+                &mut measurer,
+                &mut diagnostics,
+                &mut failed_slides,
+            )?);
         }
         if pages.len() > contract_limits.max_physical_pages {
             return Err(error(
@@ -441,6 +402,7 @@ impl DeckPlanner {
 
         let mut diagnostics = Vec::new();
         let mut pages = Vec::new();
+        let mut failed_slides = Vec::new();
         let mut invalidated_logical_slides = Vec::new();
         let mut invalidated_previous_pages = Vec::new();
         let mut invalidated_pages = Vec::new();
@@ -468,30 +430,13 @@ impl DeckPlanner {
             if let Some(previous) = previous_pages.get(&slide.id) {
                 invalidated_previous_pages.extend(previous.iter().map(|page| page.id));
             }
-            let layout = select_layout(slide, template).ok_or_else(|| {
-                error(
-                    DeckDiagnosticCode::PLAN_MISSING_LAYOUT,
-                    "template has no compatible layout for a logical slide",
-                    Some(slide.id),
-                )
-            })?;
-            let planned =
-                match self.plan_slide(slide, layout, template, &mut measurer, &mut diagnostics) {
-                    Ok(planned) => planned,
-                    Err(failure) if failure.code == DeckDiagnosticCode::PLAN_ATOMIC_OVERFLOW => {
-                        let mut incompatible = previous_plan.clone();
-                        incompatible.failed_slides.push(slide.id);
-                        return self.replan(
-                            previous_spec,
-                            &incompatible,
-                            next_spec,
-                            template,
-                            fonts,
-                            contract_limits,
-                        );
-                    }
-                    Err(failure) => return Err(failure),
-                };
+            let planned = self.plan_or_isolate(
+                slide,
+                template,
+                &mut measurer,
+                &mut diagnostics,
+                &mut failed_slides,
+            )?;
             invalidated_pages.extend(planned.iter().map(|page| page.id));
             pages.extend(planned);
         }
@@ -524,7 +469,7 @@ impl DeckPlanner {
             template_id: template.id,
             page_size: template.page_size,
             pages,
-            failed_slides: Vec::new(),
+            failed_slides,
             diagnostics,
         };
         let report = validate_deck_plan(next_spec, template, &plan, contract_limits);
@@ -598,6 +543,38 @@ impl DeckPlanner {
                 region
             })
             .collect()
+    }
+
+    fn plan_or_isolate(
+        &self,
+        slide: &LogicalSlide,
+        template: &DeckTemplatePlan,
+        measurer: &mut Measurer<'_>,
+        diagnostics: &mut Vec<DeckDiagnostic>,
+        failed_slides: &mut Vec<StableId>,
+    ) -> Result<Vec<PhysicalPage>, PlanError> {
+        let result = match select_layout(slide, template) {
+            Some(layout) => self.plan_slide(slide, layout, template, measurer, diagnostics),
+            None => Err(error(
+                DeckDiagnosticCode::PLAN_MISSING_LAYOUT,
+                "template has no compatible layout for a logical slide",
+                Some(slide.id),
+            )),
+        };
+        match result {
+            Err(failure)
+                if matches!(
+                    failure.code,
+                    DeckDiagnosticCode::PLAN_ATOMIC_OVERFLOW
+                        | DeckDiagnosticCode::PLAN_MISSING_LAYOUT
+                ) =>
+            {
+                failed_slides.push(slide.id);
+                diagnostics.extend(failure.diagnostics);
+                Ok(Vec::new())
+            }
+            other => other,
+        }
     }
 
     fn plan_slide(
@@ -838,6 +815,16 @@ impl DeckPlanner {
                 Some(slide.id),
             )
         })?;
+        if let Some(unit) = units
+            .iter()
+            .find(|unit| !primary.accepts.contains(&unit.node.role))
+        {
+            return Err(error(
+                DeckDiagnosticCode::PLAN_MISSING_LAYOUT,
+                "layout has no compatible body region for this block",
+                Some(unit.node.id),
+            ));
+        }
         let first_page_nodes = header_nodes.iter().map(|node| node.id).collect::<Vec<_>>();
         let body_pages = if groups.is_empty() {
             Vec::new()
@@ -2458,10 +2445,12 @@ fn validate_planning_inputs(
             diagnostics: report.diagnostics,
         });
     }
-    if template
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+    if template.layouts.is_empty()
+        || template.regions.is_empty()
+        || template
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
     {
         return Err(error(
             DeckDiagnosticCode::PLAN_MISSING_LAYOUT,
@@ -4280,55 +4269,56 @@ fn select_layout<'a>(
     slide: &LogicalSlide,
     template: &'a DeckTemplatePlan,
 ) -> Option<&'a TemplateLayout> {
-    let role = if slide.kind == LogicalSlideKind::Content
-        && !slide
-            .nodes
-            .first()
-            .is_some_and(|node| matches!(node.role, SemanticRole::Title | SemanticRole::Section))
-        && slide.nodes.iter().any(|node| {
-            matches!(
-                node.role,
-                SemanticRole::Statement | SemanticRole::Quote | SemanticRole::DisplayMath
-            )
-        }) {
-        TemplateLayoutCapability::Statement
-    } else {
-        match slide.kind {
-            LogicalSlideKind::Title
-                if title_layout_holds(slide, template)
-                    || !template.layouts.iter().any(|layout| {
-                        layout.capability == TemplateLayoutCapability::ContentEnvelope
-                    }) =>
-            {
-                TemplateLayoutCapability::Title
-            }
-            // A cover holds only its details; a title slide that also carries a
-            // list, table, figure or other body content is laid out as content.
-            LogicalSlideKind::Title | LogicalSlideKind::Content => {
-                TemplateLayoutCapability::ContentEnvelope
-            }
-        }
+    let find = |capability| {
+        template
+            .layouts
+            .iter()
+            .find(|layout| layout.capability == capability)
     };
-    template
-        .layouts
-        .iter()
-        .find(|layout| layout.capability == role)
-}
-
-/// Whether every block after a title slide's heading has a cover-details
-/// region on the template's title layout.
-fn title_layout_holds(slide: &LogicalSlide, template: &DeckTemplatePlan) -> bool {
-    let Some(layout) = template
-        .layouts
-        .iter()
-        .find(|layout| layout.capability == TemplateLayoutCapability::Title)
-    else {
-        return true;
+    let content = find(TemplateLayoutCapability::ContentEnvelope);
+    let preferred = match slide.kind {
+        LogicalSlideKind::Title => TemplateLayoutCapability::Title,
+        LogicalSlideKind::Content
+            if !slide.nodes.first().is_some_and(|node| {
+                matches!(node.role, SemanticRole::Title | SemanticRole::Section)
+            }) && slide.nodes.iter().any(|node| {
+                matches!(
+                    node.role,
+                    SemanticRole::Statement | SemanticRole::Quote | SemanticRole::DisplayMath
+                )
+            }) =>
+        {
+            TemplateLayoutCapability::Statement
+        }
+        LogicalSlideKind::Content => return content,
+    };
+    let Some(layout) = find(preferred) else {
+        return content;
     };
     let regions = layout_regions(layout, template);
-    let (_, body) = split_headers(&slide.nodes, TemplateLayoutCapability::Title);
-    body.iter()
+    let (headers, body) = split_headers(&slide.nodes, preferred);
+    // Only the heading can occupy the fixed title slot. All other blocks
+    // share the primary flow, even when a heading slot accepts their role.
+    let fits = headers
+        .iter()
         .all(|node| compatible_region(node, &regions).is_some())
+        && primary_region(preferred, &regions)
+            .is_some_and(|region| body.iter().all(|node| accepts_flow(region, node)));
+    if fits {
+        Some(layout)
+    } else {
+        content.or(Some(layout))
+    }
+}
+
+fn accepts_flow(region: &TemplateRegion, node: &SemanticNode) -> bool {
+    region.accepts.contains(&node.role)
+        && match &node.content {
+            SemanticContent::Children(children) => {
+                children.iter().all(|child| accepts_flow(region, child))
+            }
+            _ => true,
+        }
 }
 
 fn layout_regions<'a>(
@@ -4611,7 +4601,7 @@ fn plan_id(
     limits: &DeckLimits,
 ) -> StableId {
     let mut digest = Sha256::new();
-    digest.update(b"wasmppt/deck-layout/plan/v17\0");
+    digest.update(b"wasmppt/deck-layout/plan/v18\0");
     match spec.encode(limits) {
         Ok(encoded) => digest.update(Sha256::digest(encoded)),
         Err(_) => digest.update(spec.id.as_bytes()),
@@ -5670,6 +5660,84 @@ mod tests {
                 .iter()
                 .all(|page| page.template_layout_id == content)
         );
+    }
+
+    #[test]
+    fn cover_details_follow_the_heading_into_the_content_body() {
+        let template = cover_and_content_template(3_000_000);
+        for block in [
+            code_node(5, "Hello\nthere"),
+            text_node(5, SemanticRole::Section, SplitPolicy::Never, "Section"),
+        ] {
+            let mut input = spec(vec![
+                text_node(3, SemanticRole::Title, SplitPolicy::Never, "Title"),
+                text_node(4, SemanticRole::Subtitle, SplitPolicy::Text, "Author"),
+                block,
+            ]);
+            input.logical_slides[0].kind = LogicalSlideKind::Title;
+            let plan = DeckPlanner::default()
+                .plan(&input, &template, &FontCatalog::default(), &limits())
+                .unwrap();
+            assert_eq!(plan.pages.len(), 1);
+            assert_eq!(plan.pages[0].template_layout_id, template.layouts[0].id);
+            assert!(validate_deck_plan(&input, &template, &plan, &limits()).is_valid());
+        }
+    }
+
+    #[test]
+    fn incompatible_middle_slide_is_isolated_on_full_and_incremental_plans() {
+        let mut input = spec(vec![text_node(
+            3,
+            SemanticRole::Title,
+            SplitPolicy::Never,
+            "First",
+        )]);
+        input.logical_slides[0].kind = LogicalSlideKind::Title;
+        for key in [8, 10] {
+            let mut slide = input.logical_slides[0].clone();
+            slide.id = id(key);
+            slide.nodes[0].id = id(key + 1);
+            input.logical_slides.push(slide);
+        }
+        let template = title_template(2_500_000);
+        let planner = DeckPlanner::default();
+        let fonts = FontCatalog::default();
+        let plan = |spec: &DeckSpec| planner.plan(spec, &template, &fonts, &limits()).unwrap();
+        let ready = plan(&input);
+        for missing_layout in [false, true] {
+            let mut edited = input.clone();
+            if missing_layout {
+                edited.logical_slides[1].kind = LogicalSlideKind::Content;
+            } else {
+                edited.logical_slides[1]
+                    .nodes
+                    .push(code_node(12, "Hello\nthere"));
+            }
+            let partial = plan(&edited);
+            assert_eq!(partial.failed_slides, [id(8)]);
+            assert_eq!(
+                partial.pages,
+                [ready.pages[0].clone(), ready.pages[2].clone()]
+            );
+            assert!(
+                partial
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == DeckDiagnosticCode::PLAN_MISSING_LAYOUT
+                        && d.node_id == Some(id(if missing_layout { 8 } else { 12 })))
+            );
+            let update = planner
+                .replan(&input, &ready, &edited, &template, &fonts, &limits())
+                .unwrap();
+            assert_eq!(update.plan, partial);
+            let repaired = planner
+                .replan(&edited, &partial, &input, &template, &fonts, &limits())
+                .unwrap();
+            assert_eq!(repaired.plan, ready);
+        }
+        let mut invalid = template;
+        invalid.layouts.clear();
+        assert!(planner.plan(&input, &invalid, &fonts, &limits()).is_err());
     }
 
     #[test]
@@ -9498,6 +9566,7 @@ mod tests {
                     margins: TextMargins::default(),
                     text_levels: vec![text_level(2_000)],
                     accepts: vec![
+                        SemanticRole::Subtitle,
                         SemanticRole::Section,
                         SemanticRole::Prose,
                         SemanticRole::List,

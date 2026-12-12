@@ -350,7 +350,7 @@ fn compiles_the_v3_envelope_contract_deterministically() {
         second.plan.encode(&DeckLimits::default()).unwrap()
     );
     assert_eq!(first.plan.compiler_policy, "cortex-theme-starter-v3");
-    assert_eq!(first.plan.validator_version, 5);
+    assert_eq!(first.plan.validator_version, 6);
 }
 
 #[test]

@@ -46,7 +46,8 @@ profile. PowerPoint preserves `matchingName` and placeholder identities when a S
 and saved normally.
 
 The title subtitle region accepts subtitle, prose, and credit text without guessing whether a block
-is an author, date, or description. The content body accepts all supported semantic body roles.
+is an author, date, or description. The content body accepts subtitles alongside other body roles so a cover with mixed
+content preserves its original subtitle semantics.
 Footer, date, and slide-number placeholders are preserved page-furniture assets rather than
 semantic regions.
 

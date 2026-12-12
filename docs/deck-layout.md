@@ -138,11 +138,11 @@ including continued ordered-list numbers and hanging indentation, participate in
 On a title layout only the title is a fixed header. Every following subtitle, prose, or credit
 block flows through the subtitle region in source order. The same bounded candidate search places
 those cover details without overlapping independently positioned header and body fragments.
-A title slide uses the title layout only when the layout has a region for every block after the
-heading. A title slide that also carries a list, table, figure, code or other body content is
+The planner checks the primary flow region for blocks following the fixed heading.
+A section heading in that flow cannot claim the fixed title slot. A statement with
+incompatible body blocks also falls back to the content envelope when available. A title slide that also carries a list, table, figure, code or other body content is
 planned on the content envelope instead, with its title as the content heading, so that content
-paginates like any other content slide. A template without a content envelope keeps the title
-layout.
+paginates like any other content slide. The subtitle flows with body content on that layout.
 
 ## Candidate search and cost
 
@@ -288,7 +288,10 @@ geometry and typography. Continuation chrome uses the first page's exact title
 frame and type size, including the measured synthetic continuation suffix.
 
 An atomic group that cannot fit any legal candidate at its floor produces
-`PLAN_ATOMIC_OVERFLOW`. Its logical slide enters `DeckPlan::failed_slides` with
+`PLAN_ATOMIC_OVERFLOW`. A missing slide layout or incompatible header or body
+flow on an otherwise valid template produces `PLAN_MISSING_LAYOUT`. Full and
+incremental planning check the actual flow units before pagination. In either
+case the logical slide enters `DeckPlan::failed_slides` with
 source diagnostics; other slides continue. Validation proves exact ordered
 coverage of ready slides and a unique, diagnosed, source-owned failed inventory
 with no physical output. Failed prior revisions conservatively use full

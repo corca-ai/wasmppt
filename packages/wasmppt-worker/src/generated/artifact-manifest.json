@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "buildSourceSha256": "7a4d03dedd403a2292bfae485665103fd65b7e22ed5336ae9cbbe412de846db5",
+  "buildSourceSha256": "1707e5a0a6cf14faa14af7e5fad9d26e8ca57fd2657d800b98bdfc8bfeb66cca",
   "artifacts": {
-    "packages/wasmppt-worker/src/generated/wasmppt_wasm_bg.wasm": "208ab06fc9a5b38d199838b1b57ad0f7a944a7fb459b0c759fadf9aef45a56dd",
+    "packages/wasmppt-worker/src/generated/wasmppt_wasm_bg.wasm": "16cfb70ac69b3df645162ae9c4ea5e72e664a29a0daa1b3b2bd397f2fc5864e9",
     "packages/wasmppt-worker/src/generated/metafile/wasmppt_metafile_wasm_bg.wasm": "20342da87d9cebe57df9cc972d82432c8906b7d499173e5e00d776e8a5998188",
     "packages/wasmppt-worker/src/generated/shaper/wasmppt_shaper_wasm_bg.wasm": "12f80e5257d1042daf0eade43067430c487e73c4d6126365b7d6a73628345f35"
   }

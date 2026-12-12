@@ -55,6 +55,9 @@ For inline formula flow, surrounding text leaves remain editable text boxes and 
 remain SVG pictures. All leaves inherit the `Prose` or `Subtitle` container role, including in a
 template region that accepts only subtitles. The composer suppresses per-placeholder body margins
 with explicit zero insets because the planner has already applied the parent region margins once.
+An inline formula list item also emits a separate native bullet or number
+paragraph at the planner's marker frame. The formula and adjacent text keep
+their own planned picture and editable text shapes.
 Consecutive text spans on the same planned row are rejoined into one native text box between
 formula pictures so PowerPoint performs normal word spacing inside the sentence; the composer
 otherwise consumes the planned horizontal frames without repeating baseline, wrapping, or

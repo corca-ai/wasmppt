@@ -301,6 +301,9 @@ scales each formula from its natural CSS-pixel extent at that same size, packs t
 order, and wraps only between atoms. Atoms on one row are vertically centered against the row's
 maximum extent. Inline text uses font advances when the requested font is available and a
 character-class advance estimate otherwise; it does not inherit the block-flow minimum width.
+When a list item pairs an empty native-list marker with that flow, the marker
+reserves the list indentation and shares the first formula row. The pair remains
+one pagination group, including when the formula is the first atom.
 Hosts may supply `DeckPlanner::plan_with_inline_measurer` with the same font resolver and advances
 used for painting. Theme font tokens resolve to the composed run's concrete family before host
 measurement. The measured advances, including template emphasis and inline-code faces, enter

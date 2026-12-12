@@ -49,6 +49,10 @@ It also owns:
   node containing editable text leaves and one or more SVG formula leaves in source order. Every
   leaf inherits the container role so the flow remains valid in that text region. A standalone
   `DisplayMath` remains a display formula;
+- a list item with inline formula may use a `List` `Children` node containing a
+  single empty native-list marker and a `Prose` inline formula flow. The two
+  children share one layout group, so the editable bullet and formula remain on
+  the same row;
 - explicit `Never`, `Text`, `ListItems`, `TableRows`, `CodeLines`, and `Children` split policy;
 - raster and SVG resources as binary bytes with media type and optional host-observed dimension
   hints, which the core validates or replaces with dimensions derived from bounded bytes. An SVG

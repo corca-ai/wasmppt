@@ -168,6 +168,16 @@ impl<'a> FlowBuilder<'a> {
                     index += 1;
                 }
             }
+            SemanticRole::List
+                if children.len() == 2
+                    && matches!(children[0].content, SemanticContent::List(_))
+                    && matches!(children[1].content, SemanticContent::Children(_)) =>
+            {
+                let group = forced_group.unwrap_or_else(|| self.group());
+                for child in children {
+                    self.node(child, Some(group), gallery_item)?;
+                }
+            }
             SemanticRole::Quote => self.quote(children, forced_group, gallery_item)?,
             SemanticRole::Section => {
                 let relation = forced_group.unwrap_or_else(|| self.group());
@@ -361,7 +371,9 @@ pub(crate) fn code_line(text: &str, index: u32) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wasmppt_deck::{RichText, RichTextRun, SourceRange, StableId, SvgContent, TextMarks};
+    use wasmppt_deck::{
+        ListContent, ListItem, RichText, RichTextRun, SourceRange, StableId, SvgContent, TextMarks,
+    };
 
     fn test_node(id: u8, role: SemanticRole, content: SemanticContent) -> SemanticNode {
         SemanticNode {
@@ -473,5 +485,43 @@ mod tests {
         };
         assert!(is_inline_math_container(&prose, prose_children));
         assert!(!is_inline_math_container(&section, section_children));
+    }
+
+    #[test]
+    fn native_list_marker_and_inline_formula_share_one_flow_group() {
+        let marker = test_node(
+            2,
+            SemanticRole::List,
+            SemanticContent::List(ListContent {
+                ordered: false,
+                start: 1,
+                items: vec![ListItem {
+                    id: StableId::from_bytes([3; 16]),
+                    source: SourceRange::new("deck.md", 2, 3),
+                    blocks: vec![],
+                    children: vec![],
+                }],
+            }),
+        );
+        let formula = test_node(
+            4,
+            SemanticRole::Prose,
+            SemanticContent::Children(vec![
+                test_text(5, SemanticRole::Prose, "Constant "),
+                test_svg(6, SemanticRole::Prose),
+                test_text(7, SemanticRole::Prose, " is positive"),
+            ]),
+        );
+        let item = test_node(
+            1,
+            SemanticRole::List,
+            SemanticContent::Children(vec![marker, formula]),
+        );
+        let nodes = [item];
+        let units = build_flow(&nodes, &[], 100).unwrap();
+        assert_eq!(units.len(), 4);
+        assert!(units.iter().all(|unit| unit.group == units[0].group));
+        assert_eq!(units[0].node.role, SemanticRole::List);
+        assert_eq!(units[2].node.role, SemanticRole::Prose);
     }
 }

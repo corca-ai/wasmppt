@@ -1425,7 +1425,11 @@ fn role_matches(node: &SemanticNode, parent: Option<&SemanticNode>) -> bool {
         });
     }
     match node.role {
-        SemanticRole::List => matches!(node.content, SemanticContent::List(_)),
+        SemanticRole::List => match &node.content {
+            SemanticContent::List(_) => true,
+            SemanticContent::Children(children) => valid_list_children(children),
+            _ => false,
+        },
         SemanticRole::Table => matches!(node.content, SemanticContent::Table(_)),
         SemanticRole::Chart => matches!(node.content, SemanticContent::Chart(_)),
         SemanticRole::Code => matches!(node.content, SemanticContent::Code(_)),
@@ -1445,6 +1449,30 @@ fn role_matches(node: &SemanticNode, parent: Option<&SemanticNode>) -> bool {
             SemanticContent::Text(_) | SemanticContent::Children(_)
         ),
     }
+}
+
+fn valid_list_children(children: &[SemanticNode]) -> bool {
+    if children.is_empty() {
+        return false;
+    }
+    if children
+        .iter()
+        .all(|child| child.role == SemanticRole::List)
+    {
+        return true;
+    }
+    let [marker, body] = children else {
+        return false;
+    };
+    marker.role == SemanticRole::List
+        && matches!(&marker.content, SemanticContent::List(list)
+            if list.items.len() == 1
+                && list.items[0].blocks.is_empty()
+                && list.items[0].children.is_empty())
+        && body.role == SemanticRole::Prose
+        && matches!(&body.content, SemanticContent::Children(leaves)
+            if leaves.iter().any(|leaf| matches!(leaf.content, SemanticContent::Svg(_)))
+                && leaves.iter().any(|leaf| matches!(leaf.content, SemanticContent::Text(_))))
 }
 
 fn safe_hyperlink(kind: HyperlinkKind, target: &str) -> bool {

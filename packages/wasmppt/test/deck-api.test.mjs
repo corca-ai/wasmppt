@@ -183,6 +183,43 @@ test('asset registrations deduplicate bytes, have independent leases, and snapsh
   await result.value.dispose()
 })
 
+test('a list keeps its native bullet beside an inline SVG formula', async t => {
+  const { engine, deck, template } = await fixture(t)
+  const png = await engine.registerAsset({
+    bytes: Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==', 'base64')),
+    mediaType: 'image/png',
+  })
+  const svg = await engine.registerAsset({
+    bytes: new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><text x="0" y="20">c</text></svg>'),
+    mediaType: 'image/svg+xml',
+    intrinsicSize: { width: 24, height: 24 },
+  })
+  t.after(async () => { await svg.dispose(); await png.dispose() })
+  const input = { key: 'list-math', slides: [{ key: 'slide', kind: 'content', nodes: [{
+    key: 'list', role: 'list', split: 'children', content: { kind: 'children', nodes: [{
+      key: 'item', role: 'list', split: 'children', content: { kind: 'children', nodes: [
+        { key: 'marker', role: 'list', split: 'list-items', content: { kind: 'list', list: {
+          ordered: false, start: 1, items: [{ key: 'marker-item', blocks: [], children: [] }],
+        } } },
+        { key: 'body', role: 'prose', split: 'children', content: { kind: 'children', nodes: [
+          { key: 'formula', role: 'prose', content: { kind: 'svg', assetId: svg.id, fallbackAssetId: png.id, sourceText: '$c$' } },
+          { key: 'text', role: 'prose', content: { kind: 'text', text: { runs: [{ text: ' : positive constant' }] } } },
+        ] } },
+      ] } },
+    ] } },
+  ] }] }
+  const snapshot = await replace(deck, template, input)
+  try {
+    const scene = await snapshot.resolvePage(snapshot.pages[0].id)
+    const bullet = scene.commands.find(command => command.kind === 'draw-rich-text' && command.frame.paragraphs.some(paragraph => paragraph.bullet === '•'))
+    const formula = scene.commands.find(command => command.kind === 'draw-image')
+    const text = scene.commands.find(command => command.kind === 'draw-rich-text' && command.frame.paragraphs.some(paragraph => paragraph.runs.some(run => run.text.includes('positive constant'))))
+    assert.ok(bullet && formula && text)
+    assert.equal(bullet.bounds.y, text.bounds.y)
+    assert.ok((await pptx(snapshot)).length > 0)
+  } finally { await snapshot.dispose() }
+})
+
 test('registered exact font bytes reach semantic planning and remain valid after owner disposal', async t => {
   const { engine, deck, template } = await fixture(t)
   const bytes = await readFile(new URL('../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.ttf', import.meta.url))

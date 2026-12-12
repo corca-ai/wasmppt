@@ -1912,15 +1912,24 @@ impl DeckPlanner {
         target: &FitTarget<'_>,
         measurer: &mut Measurer<'_>,
     ) -> Result<Option<FittedGroup<'a>>, PlanError> {
-        let inline_role = group.units.first().map(|unit| unit.node.role);
-        let inline = group.units.len() > 1
+        let marker = group.units.first().filter(|unit| {
+            matches!(&unit.node.content, SemanticContent::List(list)
+                if list.items.len() == 1 && list.items[0].blocks.is_empty()
+                    && list.items[0].children.is_empty())
+        });
+        let inline_units = if marker.is_some() {
+            &group.units[1..]
+        } else {
+            group.units.as_slice()
+        };
+        let inline_role = inline_units.first().map(|unit| unit.node.role);
+        let inline = inline_units.len() > 1
             && inline_role
                 .is_some_and(|role| matches!(role, SemanticRole::Prose | SemanticRole::Subtitle))
-            && group
-                .units
+            && inline_units
                 .iter()
                 .any(|unit| matches!(unit.node.content, SemanticContent::Svg(_)))
-            && group.units.iter().all(|unit| {
+            && inline_units.iter().all(|unit| {
                 Some(unit.node.role) == inline_role
                     && matches!(
                         unit.node.content,
@@ -1947,9 +1956,19 @@ impl DeckPlanner {
         let mut font_size = initial_size;
         loop {
             let line_height = text_line_height(font_size);
-            let mut items = Vec::with_capacity(group.units.len());
+            let marker_width = marker.map_or(0, |_| {
+                wasmppt_deck::list_paragraph_indentation(target.region, 0, true)
+                    .0
+                    .max(i64::from(font_size).saturating_mul(127))
+            });
+            let inline_width = content.width.saturating_sub(marker_width);
+            if inline_width <= 0 {
+                return Ok(None);
+            }
+            let inline_x = content.x.saturating_add(marker_width);
+            let mut items = Vec::with_capacity(inline_units.len());
             let mut failed = false;
-            for unit in &group.units {
+            for unit in inline_units {
                 let measured = measurer
                     .measure(
                         unit.node,
@@ -1974,14 +1993,13 @@ impl DeckPlanner {
                     (
                         measurer
                             .inline_text_width(unit.node, unit.slice, target.region, font_size)
-                            .min(content.width)
+                            .min(inline_width)
                             .saturating_add(leading_space),
                         line_height,
                         leading_space,
                     )
                 };
-                if width <= 0 || height <= 0 || width.saturating_sub(leading_space) > content.width
-                {
+                if width <= 0 || height <= 0 || width.saturating_sub(leading_space) > inline_width {
                     failed = true;
                     break;
                 }
@@ -1999,7 +2017,7 @@ impl DeckPlanner {
                     } else {
                         *width
                     };
-                    if line_width > 0 && line_width.saturating_add(packed_width) > content.width {
+                    if line_width > 0 && line_width.saturating_add(packed_width) > inline_width {
                         lines.push((line_start, index, line_width, line_height_max));
                         line_start = index;
                         line_width = 0;
@@ -2029,14 +2047,35 @@ impl DeckPlanner {
                             })
                     });
                 if total_height <= content.height {
-                    let mut placements = Vec::with_capacity(items.len());
+                    let mut placements = Vec::with_capacity(group.units.len());
+                    if let Some(marker) = marker {
+                        let first_row_height = lines.first().map_or(line_height, |line| line.3);
+                        placements.push(FittedPlacement {
+                            node: marker.node,
+                            slice: marker.slice,
+                            frame: EmuRect {
+                                x: content.x,
+                                y: content.y.saturating_add(
+                                    first_row_height.saturating_sub(line_height) / 2,
+                                ),
+                                width: marker_width,
+                                height: line_height,
+                            },
+                            font_size,
+                            reduction: initial_size.saturating_sub(font_size),
+                            width_penalty: 0,
+                            font_risk: false,
+                            media: None,
+                            repeat_table_header_rows: 0,
+                        });
+                    }
                     let mut y = content.y;
                     for (start, end, _, row_height) in lines {
-                        let mut x = content.x;
+                        let mut x = inline_x;
                         for (unit, measured, intrinsic, width, height, leading_space) in
                             &items[start..end]
                         {
-                            let at_line_start = x == content.x;
+                            let at_line_start = x == inline_x;
                             let visible_width = width.saturating_sub(*leading_space).max(1);
                             let gap = if at_line_start { 0 } else { *leading_space };
                             let slot = EmuRect {
@@ -5903,6 +5942,88 @@ mod tests {
                 "host advance changes invalidate plan identity"
             );
         }
+    }
+
+    #[test]
+    fn inline_formula_in_list_keeps_native_marker_beside_formula() {
+        let source = SourceRange::new("deck.md", 40, 90);
+        let marker_source = SourceRange::new("deck.md", 40, 42);
+        let mut last = text_node(
+            9,
+            SemanticRole::Prose,
+            SplitPolicy::Never,
+            " : positive constant",
+        );
+        last.source = SourceRange::new("deck.md", 45, 70);
+        let marker = SemanticNode {
+            id: id(5),
+            source: marker_source.clone(),
+            role: SemanticRole::List,
+            split: SplitPolicy::ListItems,
+            content: SemanticContent::List(ListContent {
+                ordered: false,
+                start: 1,
+                items: vec![ListItem {
+                    id: id(6),
+                    source: marker_source,
+                    blocks: vec![],
+                    children: vec![],
+                }],
+            }),
+        };
+        let formula = SemanticNode {
+            id: id(7),
+            source: SourceRange::new("deck.md", 42, 70),
+            role: SemanticRole::Prose,
+            split: SplitPolicy::Children,
+            content: SemanticContent::Children(vec![
+                SemanticNode {
+                    id: id(10),
+                    source: SourceRange::new("deck.md", 42, 45),
+                    role: SemanticRole::Prose,
+                    split: SplitPolicy::Never,
+                    content: SemanticContent::Svg(wasmppt_deck::SvgContent {
+                        resource_id: id(90),
+                        fallback_resource_id: None,
+                        source_text: Some("$c$".to_owned()),
+                    }),
+                },
+                last,
+            ]),
+        };
+        let item = SemanticNode {
+            id: id(4),
+            source,
+            role: SemanticRole::List,
+            split: SplitPolicy::Children,
+            content: SemanticContent::Children(vec![marker, formula]),
+        };
+        let mut spec = spec(vec![
+            text_node(3, SemanticRole::Title, SplitPolicy::Never, "Constants"),
+            item,
+        ]);
+        spec.resources.push(DeckResource {
+            id: id(90),
+            kind: ResourceKind::Svg,
+            media_type: "image/svg+xml".to_owned(),
+            bytes: br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.to_vec().into(),
+            intrinsic_size: Some(PixelSize {
+                width: 24,
+                height: 24,
+            }),
+        });
+        let template = template(500_000);
+        let plan = DeckPlanner::default()
+            .plan(&spec, &template, &FontCatalog::default(), &limits())
+            .unwrap();
+        let parts = [id(5), id(10), id(9)].map(|node| {
+            fragments(&plan.pages[0])
+                .find(|fragment| fragment.source_node_id == node)
+                .unwrap()
+                .frame
+        });
+        assert!(parts.windows(2).all(|pair| pair[0].x < pair[1].x));
+        assert!(validate_deck_plan(&spec, &template, &plan, &limits()).is_valid());
     }
 
     #[test]

@@ -34,7 +34,7 @@ const LAYOUT_TYPE: &str =
 const PML_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const STRICT_PML_NS: &str = "http://purl.oclc.org/ooxml/presentationml/main";
 const POLICY: &str = "cortex-theme-starter-v3";
-const VALIDATOR_VERSION: u32 = 5;
+const VALIDATOR_VERSION: u32 = 6;
 
 #[derive(Clone, Copy)]
 struct CapabilityContract {
@@ -1328,6 +1328,7 @@ fn accepted_roles(role: RegionRole) -> Vec<SemanticRole> {
             SemanticRole::Credit,
         ],
         RegionRole::Body => vec![
+            SemanticRole::Subtitle,
             SemanticRole::Section,
             SemanticRole::Prose,
             SemanticRole::List,

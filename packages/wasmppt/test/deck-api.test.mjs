@@ -283,6 +283,22 @@ test('template registration respects the retained budget and rejects invalid num
 })
 
 
+test('a mixed cover preserves its subtitle and editable code on the content layout', async t => {
+  const { deck, template } = await fixture(t)
+  const input = spec('Title')
+  input.slides[0].nodes.push(
+    { key: 'author', role: 'subtitle', content: { kind: 'text', text: { runs: [{ text: 'Author' }] } } },
+    { key: 'snippet', role: 'code', split: 'code-lines', content: { kind: 'code', language: null, code: 'Hello\nthere' } },
+  )
+  const snapshot = await replace(deck, template, input)
+  t.after(() => snapshot.dispose())
+  assert.deepEqual(snapshot.failedSlides, [])
+  assert.equal(snapshot.pages.length, 1)
+  const scene = await snapshot.resolvePage(snapshot.pages[0].id)
+  for (const text of ['Title', 'Author', 'Hello', 'there']) assert.ok(paintedRun(scene, text), text)
+  assert.ok((await pptx(snapshot)).length > 0)
+})
+
 test('recoverable layout failures keep neighboring slides, source diagnostics and immutable recovery', async t => {
   const { deck, template } = await fixture(t)
   const input = spec()

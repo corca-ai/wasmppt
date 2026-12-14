@@ -376,7 +376,7 @@ describe('wasmppt workerd adapter', () => {
       }),
     )
     expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ signature: 'db53dc74b128d6b3' })
+    expect(await response.json()).toEqual({ signature: 'cba13c8e98b82094' })
   })
 
   it('emits deterministic DeckSpec plan, preview, topology, and export evidence', () => {

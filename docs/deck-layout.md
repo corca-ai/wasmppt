@@ -423,3 +423,9 @@ measurement bounds. Missing soft endpoints carry a deterministic affinity penalt
 placed headers when checking these relations. Missing relation endpoints make a
 partial page ineligible before candidate retention; they do not justify stopping
 prefix search.
+
+## Measuring equations
+
+Each inline equation occupies one object replacement character (U+FFFC) during measurement.
+Its dimensions scale with the region font. Wrapping keeps it intact, including within lists
+and table cells. Plain text extraction retains the authored fallback.

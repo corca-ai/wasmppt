@@ -93,7 +93,7 @@ theme, layout, master, media, chart, or other reachable dependency. See
 - optional stable 128-bit semantic IDs and exact source ranges used by deck authoring hit tests;
 - resolver diagnostics shared without reinterpretation by every rendering backend.
 
-WPDL version 12 is the current wire format. It carries explicit text-run whitespace preservation
+WPDL version 13 is the current wire format. It carries explicit text-run whitespace preservation
 for code indentation and run-owned hyperlinks separately from
 shape-owned semantic links, stable source identity and reading order, resolver diagnostics,
 paragraph/run-preserving text, typed spacing, authored versus live-edited AutoFit, columns,
@@ -103,7 +103,7 @@ browser runs expose paragraph-local UTF-16 ranges for selection and accessibilit
 
 The [Rust encoder](../crates/wasmppt-display/src/lib.rs) and
 [TypeScript decoder](../packages/wasmppt/src/canvas.ts) own exact field ordering and defaults.
-The decoder retains v1-v11 compatibility, filling fields absent from older scenes. Contract-sync
+The decoder retains v1-v12 compatibility, filling fields absent from older scenes. Contract-sync
 checks keep encoder, decoder, capability matrix, and these format claims aligned.
 
 SmartArt with one picture fallback provably paired by
@@ -153,3 +153,9 @@ npm run test:browser:external --workspace @corca-ai/wasmppt
 
 The CLI prints command, diagnostic, parsed-part, and structural-signature counts so corpus
 runs can detect both crashes and suspiciously empty output.
+
+## Inline equation images
+
+WPDL version 13 adds optional formula data to rich text runs. The reader registers the
+embedded SVG reference in the scene image table. Canvas and HTML use the same measured
+inline box and keep the text available as a fallback.

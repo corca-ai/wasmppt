@@ -463,8 +463,15 @@ impl<'a> Writer<'a> {
             let marks = u8::from(run.marks.bold)
                 | (u8::from(run.marks.italic) << 1)
                 | (u8::from(run.marks.strikethrough) << 2)
-                | (u8::from(run.marks.inline_code) << 3);
+                | (u8::from(run.marks.inline_code) << 3)
+                | (u8::from(run.math.is_some()) << 4);
             writer.byte(marks)?;
+            if let Some(math) = &run.math {
+                writer.id(math.resource_id)?;
+                writer.u32(math.width)?;
+                writer.u32(math.height)?;
+                writer.optional_string(math.mathml.as_deref())?;
+            }
             writer.bool(run.hyperlink.is_some())?;
             if let Some(link) = &run.hyperlink {
                 writer.byte(hyperlink_kind_tag(link.kind))?;
@@ -1077,9 +1084,19 @@ impl<'a> Reader<'a> {
             runs: self.vec("rich-text runs", |reader| {
                 let text = reader.string()?;
                 let marks = reader.byte()?;
-                if marks & !0x0f != 0 {
+                if marks & !0x1f != 0 {
                     return Err(invalid_tag("rich-text marks"));
                 }
+                let math = if marks & 16 != 0 {
+                    Some(InlineMath {
+                        resource_id: reader.id()?,
+                        width: reader.u32()?,
+                        height: reader.u32()?,
+                        mathml: reader.optional_string()?,
+                    })
+                } else {
+                    None
+                };
                 let hyperlink = if reader.bool()? {
                     Some(SafeHyperlink {
                         kind: hyperlink_kind(reader.byte()?)?,
@@ -1089,6 +1106,7 @@ impl<'a> Reader<'a> {
                     None
                 };
                 Ok(RichTextRun {
+                    math,
                     text,
                     marks: TextMarks {
                         bold: marks & 1 != 0,

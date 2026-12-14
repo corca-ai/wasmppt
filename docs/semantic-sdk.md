@@ -245,3 +245,10 @@ resource failures and work limits still reject the revision globally.
 `assertComplete()`, `exportPptx()` and `exportHtml()` reject an incomplete
 snapshot, including explicit page selections. A partial preview cannot silently
 become a downloadable deck with missing authored content.
+
+## Inline equations
+
+Use `DeckRichTextRun.math` for an equation inside a paragraph or table cell. Supply a registered
+SVG `assetId`, positive `width` and `height` in thousandths of an em, and optional Presentation
+MathML in `mathml`. Set the run's `text` to readable TeX for fallback. Keep linked or code
+content in ordinary text runs. Display equations still use their own block.

@@ -236,7 +236,7 @@ impl<'a> FlowBuilder<'a> {
         gallery_item: bool,
     ) -> Result<(), FlowError> {
         let slices = match (&node.content, node.split) {
-            (SemanticContent::Text(text), SplitPolicy::Text) => text_ranges(&text.plain_text()),
+            (SemanticContent::Text(text), SplitPolicy::Text) => text_ranges(&text.layout_text()),
             (SemanticContent::List(list), SplitPolicy::ListItems) => (0..list.items.len())
                 .map(|index| FragmentSlice::ListItems {
                     start: index as u32,
@@ -391,6 +391,7 @@ mod tests {
             role,
             SemanticContent::Text(RichText {
                 runs: vec![RichTextRun {
+                    math: None,
                     text: text.to_owned(),
                     marks: TextMarks::default(),
                     hyperlink: None,

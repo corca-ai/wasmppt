@@ -57,6 +57,7 @@ struct RawShape {
 
 #[derive(Clone, Debug, Default)]
 struct RawTextRun {
+    formula: Option<crate::InlineFormula>,
     text: String,
     preserve_whitespace: bool,
     field_type: Option<String>,
@@ -1020,6 +1021,11 @@ fn resolve_text_frame_hyperlinks(
         .iter_mut()
         .flat_map(|paragraph| paragraph.runs.iter_mut())
     {
+        if let Some(formula) = &mut run.formula {
+            formula.part_name =
+                relationship_target(graph, relationship_part, &formula.relationship_id)
+                    .map(|id| graph.part_name(graph.part(id)).to_owned());
+        }
         run.hyperlink = run
             .hyperlink
             .take()
@@ -1081,6 +1087,7 @@ fn resolve_text_frame(
                         let mut style = paragraph_style.clone();
                         style.overlay(&run.style);
                         ResolvedTextRun {
+                            formula: run.formula.clone(),
                             text: if run.field_type.as_deref().is_some_and(|field_type| {
                                 field_type.eq_ignore_ascii_case("slidenum")
                             }) {
@@ -1940,13 +1947,38 @@ fn parse_table_cell_borders(
     borders
 }
 
+fn is_math_name(document: &XmlDocument, name: &wasmppt_xml::ExpandedName) -> bool {
+    name.namespace.is_some_and(|ns| {
+        document.namespace(ns) == "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    })
+}
+
+fn inline_formula(attributes: &[Attribute]) -> Option<crate::InlineFormula> {
+    let width = plain(attributes, "width")?.parse().ok()?;
+    let height = plain(attributes, "height")?.parse().ok()?;
+    let id = attributes
+        .iter()
+        .find(|a| a.name.local == "embed")?
+        .value
+        .clone();
+    if !(1..=64000).contains(&width) || !(1..=16000).contains(&height) {
+        return None;
+    }
+    Some(crate::InlineFormula {
+        relationship_id: id,
+        part_name: None,
+        width,
+        height,
+    })
+}
+
 fn collect_text(document: &XmlDocument, start: usize, end: usize) -> String {
     let mut output = String::new();
     for index in start..=end {
         let TokenKind::Start { name, .. } = &document.tokens()[index].kind else {
             continue;
         };
-        if name.local == "t" {
+        if name.local == "t" && !is_math_name(document, name) {
             let text_end = element_end(document, index).unwrap_or(index);
             output.push_str(&collect_raw_text(document, index, text_end));
         }
@@ -2757,7 +2789,10 @@ fn parse_rich_paragraph(
             TokenKind::Start { name, .. } if name.local == "br"
         );
         let run_end = match &document.tokens()[index].kind {
-            TokenKind::Start { name, .. } if matches!(name.local.as_str(), "r" | "fld" | "br") => {
+            TokenKind::Start { name, .. }
+                if matches!(name.local.as_str(), "r" | "fld" | "br")
+                    && !is_math_name(document, name) =>
+            {
                 element_end(document, index).unwrap_or(index).min(end)
             }
             _ => {
@@ -2776,6 +2811,7 @@ fn parse_rich_paragraph(
             let mut complex_script_font_family = None;
             let mut hyperlink_relationship_id = None;
             let mut preserve_whitespace = false;
+            let mut formula = None;
             for candidate in index..=run_end {
                 let TokenKind::Start {
                     name, attributes, ..
@@ -2797,6 +2833,12 @@ fn parse_rich_paragraph(
                                     .map(|attribute| attribute.value.clone()),
                                 _ => None,
                             });
+                } else if name.local == "formula"
+                    && name
+                        .namespace
+                        .is_some_and(|ns| document.namespace(ns) == "urn:wasmppt:inline-math:1")
+                {
+                    formula = inline_formula(attributes);
                 } else if name.local == "t" {
                     preserve_whitespace = attributes.iter().any(|attribute| {
                         attribute.name.local == "space"
@@ -2816,6 +2858,7 @@ fn parse_rich_paragraph(
             }
             paragraph.runs.push(RawTextRun {
                 text,
+                formula,
                 preserve_whitespace,
                 field_type: match &document.tokens()[index].kind {
                     TokenKind::Start {

@@ -71,3 +71,33 @@ export async function checkInlineMathBrowserApi(page, measureInlineText = true, 
   assert.equal(facts.some(fact => fact.wrapped || fact.prefixRows > 1), true,
     'long prose must wrap at planned atom boundaries')
 }
+
+export async function checkRunMath(page) {
+  const result = await page.evaluate(async () => {
+    const {createBrowserEngine, CanvasView, exportHtml} = await import('/dist/browser.js')
+    const engine = await createBrowserEngine({worker:new Worker('/dist/browser-worker.js',{type:'module'}),measureInlineText:true})
+    const view = new CanvasView(document.createElement('canvas'))
+    const deck = engine.createDeck()
+    try {
+      const {value:template} = await engine.prepareDeckTemplate(await (await fetch('/deck-gate-starter.potx')).arrayBuffer())
+      const svg = await engine.registerAsset({mediaType:'image/svg+xml',bytes:new TextEncoder().encode(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16"><rect width="24" height="16" fill="red"/></svg>')})
+      const text = {runs:[{text:'Energy '},{text:'x^2',math:{assetId:svg.id,width:1500,height:1000,mathml:'<math><msup><mi>x</mi><mn>2</mn></msup></math>'}}]}
+      const accepted = await deck.replace({template,spec:{key:'eq',slides:[{key:'s',kind:'content',nodes:[
+        {key:'h',role:'title',content:{kind:'text',text}},
+        {key:'t',role:'table',split:'table-rows',content:{kind:'table',table:{headerRows:0,columns:[{key:'col',alignment:'center'}],
+          rows:[{key:'row',cells:[{key:'cell',content:text}]}]}}}
+      ]}]}})
+      if(!accepted.ok) throw Error(JSON.stringify(accepted.diagnostics))
+      const snapshot=accepted.value
+      const rendered=await view.render(snapshot,{pageId:snapshot.pages[0].id,width:960})
+      const offline=await exportHtml(snapshot)
+      const doc = new DOMParser().parseFromString(new TextDecoder().decode(offline.bytes),'text/html')
+      const figures=doc.querySelectorAll('img[alt="x^2"][src^="data:image/svg+xml"]')
+      const count=rendered.scene.commands.filter(c=>c.kind==='draw-rich-text').flatMap(c=>c.frame.paragraphs.flatMap(p=>p.runs)).filter(r=>r.formula).length
+      await snapshot.dispose(); await template.dispose(); await svg.dispose()
+      return [count,figures.length]
+    } finally {await view.dispose(); await deck.dispose();engine.dispose()}
+  })
+  assert.deepEqual(result,[2,2])
+}

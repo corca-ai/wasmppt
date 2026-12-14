@@ -2474,6 +2474,19 @@ fn referenced_resources_equal(
 fn collect_resource_ids(nodes: &[SemanticNode], output: &mut BTreeSet<StableId>) {
     for node in nodes {
         match &node.content {
+            SemanticContent::Text(text) => output.extend(
+                text.runs
+                    .iter()
+                    .filter_map(|run| run.math.as_ref().map(|m| m.resource_id)),
+            ),
+            SemanticContent::Table(table) => output.extend(
+                table
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .flat_map(|cell| &cell.content.runs)
+                    .filter_map(|run| run.math.as_ref().map(|m| m.resource_id)),
+            ),
             SemanticContent::Image(image) => {
                 output.insert(image.resource_id);
             }
@@ -2489,10 +2502,7 @@ fn collect_resource_ids(nodes: &[SemanticNode], output: &mut BTreeSet<StableId>)
                     }
                 }
             }
-            SemanticContent::Text(_)
-            | SemanticContent::Table(_)
-            | SemanticContent::Chart(_)
-            | SemanticContent::Code(_) => {}
+            SemanticContent::Chart(_) | SemanticContent::Code(_) => {}
         }
     }
 }
@@ -3014,9 +3024,9 @@ fn ends_in_hard_break(unit: &FlowUnit<'_>) -> bool {
     };
     let mut offset = 0usize;
     for run in &text.runs {
-        let run_end = offset + run.text.len();
+        let run_end = offset + run.layout_text().len();
         if end as usize > offset && end as usize <= run_end {
-            return run.text[..end as usize - offset]
+            return run.layout_text()[..end as usize - offset]
                 .chars()
                 .next_back()
                 .is_some_and(|character| {
@@ -5620,6 +5630,7 @@ mod tests {
                             split: SplitPolicy::Never,
                             content: SemanticContent::Text(RichText {
                                 runs: vec![RichTextRun {
+math: None,
                                     text: format!(
                                         "Finding {}: the measured result stayed within the expected operating range.",
                                         item + 1
@@ -9313,6 +9324,7 @@ mod tests {
             split,
             content: SemanticContent::Text(RichText {
                 runs: vec![RichTextRun {
+                    math: None,
                     text: text.to_owned(),
                     marks: TextMarks::default(),
                     hyperlink: None,
@@ -9449,6 +9461,7 @@ mod tests {
                             split: SplitPolicy::Never,
                             content: SemanticContent::Text(RichText {
                                 runs: vec![RichTextRun {
+                                    math: None,
                                     text: format!("item {item}"),
                                     marks: TextMarks::default(),
                                     hyperlink: None,
@@ -9485,6 +9498,7 @@ mod tests {
                             source: source.clone(),
                             content: RichText {
                                 runs: vec![RichTextRun {
+                                    math: None,
                                     text: format!("row {row}"),
                                     marks: TextMarks::default(),
                                     hyperlink: None,

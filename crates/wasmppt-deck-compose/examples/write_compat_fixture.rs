@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         source: SourceRange::new("compat.md", u32::from(value) + 24, u32::from(value) + 25),
         content: RichText {
             runs: vec![RichTextRun {
+                math: None,
                 text: text.to_owned(),
                 marks: TextMarks::default(),
                 hyperlink: None,
@@ -71,6 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     split: SplitPolicy::Never,
                     content: SemanticContent::Text(RichText {
                         runs: vec![RichTextRun {
+                            math: None,
                             text: "Editable wasmppt deck output".to_owned(),
                             marks: TextMarks {
                                 bold: true,

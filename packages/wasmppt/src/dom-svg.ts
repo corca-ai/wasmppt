@@ -710,7 +710,15 @@ async function updateTextOverlay(
     const runElements = await Promise.all(plan.runs.map(async (run) => {
       const runHref = safeHref === undefined ? safeHyperlink(run.hyperlink) : undefined
       const span = document.createElement(runHref === undefined ? 'span' : 'a')
-      if (run.bulletImageResource !== undefined && imageResolver !== undefined) {
+      if (run.formula && imageResolver) {
+        const image = document.createElement('img')
+        image.src = await imageResolver(required(scene.images, run.formula.resource),signal)
+        image.alt = run.text
+        const height = run.fontSize * run.formula.height
+        Object.assign(image.style, { display: 'block', width: `${run.width}px`, height: `${height}px`,
+          transform: `translateY(${(run.fontSize - height) / 2}px)` })
+        span.replaceChildren(image)
+      } else if (run.bulletImageResource !== undefined && imageResolver !== undefined) {
         const image = document.createElement('img')
         image.src = await imageResolver(required(scene.images, run.bulletImageResource), signal)
         image.alt = ''

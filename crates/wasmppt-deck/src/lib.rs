@@ -280,15 +280,46 @@ pub struct RichText {
     pub runs: Vec<RichTextRun>,
 }
 
+impl RichTextRun {
+    pub fn layout_text(&self) -> &str {
+        if self.math.is_some() {
+            "\u{fffc}"
+        } else {
+            &self.text
+        }
+    }
+}
+
 impl RichText {
     #[must_use]
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|run| run.text.as_str()).collect()
     }
+    /// A formula is one unsplittable object for layout and fragment slicing.
+    #[must_use]
+    pub fn layout_text(&self) -> String {
+        self.runs.iter().map(|run| run.layout_text()).collect()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InlineMath {
+    pub resource_id: StableId,
+    /// Natural dimensions in thousandths of the surrounding em.
+    pub width: u32,
+    pub height: u32,
+    pub mathml: Option<String>,
+}
+
+impl InlineMath {
+    pub fn advance(&self, em: i64) -> i64 {
+        em.saturating_mul(i64::from(self.width)) / 1000
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RichTextRun {
+    pub math: Option<InlineMath>,
     pub text: String,
     pub marks: TextMarks,
     pub hyperlink: Option<SafeHyperlink>,
@@ -833,6 +864,7 @@ impl Continuation {
         let mut text = source.clone();
         if let Some(label) = &self.label {
             text.runs.push(RichTextRun {
+                math: None,
                 text: format!(" ({label})"),
                 marks: source
                     .runs

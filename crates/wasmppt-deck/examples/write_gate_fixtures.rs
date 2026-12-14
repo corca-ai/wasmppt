@@ -1335,6 +1335,7 @@ fn rich_node(value: u8) -> SemanticNode {
         content: SemanticContent::Text(RichText {
             runs: vec![
                 RichTextRun {
+                    math: None,
                     text: concat!(
                         "Bold 한국어 introduces a measured paragraph. ",
                         "A second sentence establishes a stable break opportunity. ",
@@ -1352,6 +1353,7 @@ fn rich_node(value: u8) -> SemanticNode {
                     }),
                 },
                 RichTextRun {
+                    math: None,
                     text: concat!(
                         "Italic العربية and inline code continue the same source block. ",
                         "The sixth sentence tests width demand. The seventh tests height demand. ",
@@ -1601,6 +1603,7 @@ fn definition_node(value: u8) -> SemanticNode {
 fn plain(text: &str) -> RichText {
     RichText {
         runs: vec![RichTextRun {
+            math: None,
             text: text.to_owned(),
             marks: TextMarks::default(),
             hyperlink: None,

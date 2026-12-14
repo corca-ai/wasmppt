@@ -89,7 +89,10 @@ export interface SceneTextStyle {
   readonly marginBottom: number
 }
 
+interface SceneFormula { readonly resource: number; readonly width: number; readonly height: number }
+
 export interface SceneTextRun {
+  readonly formula?: SceneFormula | undefined
   readonly text: string
   readonly preserveWhitespace?: boolean
   readonly style: SceneTextStyle
@@ -324,7 +327,7 @@ export function decodeDisplayList(input: ArrayBuffer | Uint8Array): DisplayScene
   const reader = new BinaryReader(bytes)
   if (reader.ascii(4) !== 'WPDL') throw new Error('display list has an invalid magic value')
   const version = reader.u16()
-  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12) {
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13) {
     throw new Error(`unsupported display-list version ${version}`)
   }
   if (reader.u16() !== 0) throw new Error('display-list reserved flags are non-zero')
@@ -905,6 +908,7 @@ export function wrapText(
 }
 
 export interface RichTextLayoutRun {
+  readonly formula?: SceneFormula | undefined
   readonly text: string
   readonly x: number
   readonly baseline: number
@@ -1000,7 +1004,7 @@ export async function buildRichTextLayout(
   const breakPlans = new Map<SceneTextRun, readonly string[]>()
   await Promise.all(command.frame.paragraphs.flatMap((paragraph) =>
     paragraph.runs.map(async (run) => {
-      breakPlans.set(run, command.frame.wrap ? await resolver.breakText(run.text) : [run.text])
+      breakPlans.set(run, command.frame.wrap && !run.formula ? await resolver.breakText(run.text) : [run.text])
     })))
   const measureRequests: TextMeasureRequest[] = []
   let measureFontIndex = 0
@@ -1186,7 +1190,11 @@ export async function buildRichTextLayout(
           if (isBullet && rawToken.trim() !== '' && paragraph.indent < 0) {
             rawWidth = Math.max(rawWidth, -toPixels(paragraph.indent) * scale)
           }
-          const fragments = command.frame.wrap && !isSoftWhitespace(rawToken) &&
+          const formula = isBullet ? undefined : run.formula
+          if (formula) rawWidth = pointsToCssPixels(run.style.fontSize / 100) * scale * formula.width
+          // Fit an indivisible equation wider than the available line uniformly.
+          if (formula) rawWidth = Math.min(rawWidth, available)
+          const fragments = !formula && command.frame.wrap && !isSoftWhitespace(rawToken) &&
               rawToken !== '\t' && rawWidth > available
             ? splitTokenToFit(rawToken, available, measureToken)
             : [rawToken]
@@ -1201,7 +1209,7 @@ export async function buildRichTextLayout(
                 lineWidth -= lineRuns.pop()!.width
               }
               lineHeight = lineRuns.reduce(
-                (height, existing) => Math.max(height, existing.fontSize * 1.2),
+                (height, existing) => Math.max(height, existing.fontSize * Math.max(1.2,existing.formula?.height ?? 0)),
                 0,
               )
               const previous = lineRuns[lineRuns.length - 1]
@@ -1244,6 +1252,7 @@ export async function buildRichTextLayout(
                 paragraph.direction,
                 token.replaceAll('\u00AD', ''),
               )),
+              formula: formula && { ...formula, height: Math.min(formula.height, width * formula.height / (fontSize * formula.width)) },
               bulletImageResource: isBullet && rawToken.trim() !== ''
                 ? paragraph.bulletImageResource
                 : undefined,
@@ -1253,7 +1262,7 @@ export async function buildRichTextLayout(
               hyperlink: isBullet ? undefined : run.hyperlink,
             })
             lineWidth += width
-            lineHeight = Math.max(lineHeight, fontSize * 1.2)
+            lineHeight = Math.max(lineHeight, fontSize * Math.max(1.2,formula?.height ?? 0))
             fragmentSourceOffset += token.length
           }
           if (!isBullet) runSourceOffset += rawToken.length
@@ -1392,8 +1401,9 @@ export async function buildRichTextLayout(
     if (line.alignment === 'right' || (line.alignment === 'left' && line.direction === 'rtl')) {
       x += Math.max(0, columnWidth - line.left - width)
     }
+    const hasFormula = visualRuns.some(item => item.formula)
     for (const run of visualRuns) {
-      const naturalBaseline = line.fontAlignment === 'top'
+      const naturalBaseline = hasFormula ? y + line.height / 2 + run.fontSize * 0.32 : line.fontAlignment === 'top'
         ? y + run.fontSize * 0.82
         : line.fontAlignment === 'center'
           ? y + line.height / 2 + run.fontSize * 0.32
@@ -1551,7 +1561,11 @@ function drawRichTextLayout(
       context.shadowOffsetY = 0
     }
     const bulletImage = run.bulletImageResource === undefined ? undefined : images[run.bulletImageResource]
-    if (bulletImage !== undefined) {
+    const equation = run.formula && images[run.formula.resource]
+    if (equation && run.formula) {
+      const height = run.fontSize * run.formula.height
+      context.drawImage(equation.source, run.x, run.baseline - run.fontSize * 0.32 - height / 2, run.width, height)
+    } else if (bulletImage !== undefined) {
       const size = run.fontSize
       context.drawImage(bulletImage.source, run.x, run.baseline - size * 0.82, size, size)
     } else if (run.fill?.kind !== 'none') context.fillText(run.text, start, run.baseline)
@@ -2381,9 +2395,21 @@ function readCommand(
           const eastAsianFontFamily = reader.utf8Blob()
           const complexScriptFontFamily = reader.utf8Blob()
           const hyperlink = version >= 11 ? reader.utf8Blob() : ''
-          const preserveWhitespace = version >= 12 && reader.u8() !== 0
+          const flags = version >= 12 ? reader.u8() : 0
+          const preserveWhitespace = (flags & 1) !== 0
+          let formula: SceneFormula | undefined
+          if (version >= 13 && (flags & 2) !== 0) {
+            const partName = reader.utf8Blob()
+            const relationshipId = reader.utf8Blob()
+            const width = reader.u32()
+            const height = reader.u32()
+            if (!partName || !relationshipId || !width || !height || width > 64000 || height > 16000) throw new RangeError('invalid inline formula')
+            const resource = declaredImageCount + inlineImages.push({ partName, relationshipId }) - 1
+            formula = {resource, width: width / 1000, height: height / 1000}
+          }
           runs.push({
             ...(preserveWhitespace ? { preserveWhitespace: true } : {}),
+            ...(formula === undefined ? {} : {formula}),
             text,
             style,
             eastAsianFontFamily: eastAsianFontFamily || undefined,

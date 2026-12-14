@@ -21,15 +21,18 @@ pub fn table_column_weights(table: &TableContent) -> Vec<u64> {
             let Some(column) = table.columns.get(index) else {
                 continue;
             };
-            let text = cell.content.plain_text();
-            let longest_word = text
-                .split_whitespace()
-                .map(|word| word.chars().count())
-                .max()
-                .unwrap_or(1);
-            let preferred =
-                u64::try_from(text.chars().count().clamp(longest_word.min(48), 48).max(4))
-                    .unwrap_or(u64::MAX);
+            let preferred = cell
+                .content
+                .runs
+                .iter()
+                .map(|run| {
+                    run.math.as_ref().map_or_else(
+                        || run.text.chars().count() as u64,
+                        |math| u64::from(math.width.div_ceil(500)),
+                    )
+                })
+                .sum::<u64>()
+                .clamp(4, 48);
             let alignment_weight = match column.alignment {
                 TableColumnAlignment::Start => 10,
                 TableColumnAlignment::Center => 11,

@@ -9,7 +9,7 @@ use wasmppt_layout::{
     TextVerticalAlignment, Transform,
 };
 
-pub const DISPLAY_LIST_VERSION: u16 = 12;
+pub const DISPLAY_LIST_VERSION: u16 = 13;
 const MAGIC: &[u8; 4] = b"WPDL";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1651,7 +1651,18 @@ fn encode_command(output: &mut Vec<u8>, command: &DisplayCommand) {
                         output,
                         run.hyperlink.as_deref().unwrap_or_default().as_bytes(),
                     );
-                    output.push(u8::from(run.preserve_whitespace));
+                    let math = run.formula.as_ref().filter(|m| m.part_name.is_some());
+                    output
+                        .push(u8::from(run.preserve_whitespace) | (u8::from(math.is_some()) << 1));
+                    if let Some(m) = math {
+                        push_blob(
+                            output,
+                            m.part_name.as_deref().unwrap_or_default().as_bytes(),
+                        );
+                        push_blob(output, m.relationship_id.as_bytes());
+                        push_u32(output, m.width);
+                        push_u32(output, m.height);
+                    }
                 }
             }
         }

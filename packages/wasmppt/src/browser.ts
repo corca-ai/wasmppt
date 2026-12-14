@@ -11,3 +11,5 @@ export async function createBrowserEngine(
 ): Promise<DeckEngine> {
   return initializeDeckEngine(await connectWasmpptBrowserWorker(options.worker, options.startupTimeoutMs), options)
 }
+
+export { exportPortablePptx, type PortablePptxOptions } from './deck/portable.js'

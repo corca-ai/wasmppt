@@ -1588,7 +1588,13 @@ var Writer = class {
   richText(value) {
     this.vector(value.runs, (run) => {
       this.string(run.text);
-      this.byte(Number(run.marks?.bold ?? false) | Number(run.marks?.italic ?? false) << 1 | Number(run.marks?.strikethrough ?? false) << 2 | Number(run.marks?.inlineCode ?? false) << 3);
+      this.byte(Number(run.marks?.bold ?? false) | Number(run.marks?.italic ?? false) << 1 | Number(run.marks?.strikethrough ?? false) << 2 | Number(run.marks?.inlineCode ?? false) << 3 | Number(run.math != null) << 4);
+      if (run.math != null) {
+        this.asset(run.math.assetId);
+        this.u32(run.math.width);
+        this.u32(run.math.height);
+        this.optionalString(run.math.mathml);
+      }
       this.bool(run.hyperlink != null);
       if (run.hyperlink != null) {
         const tags = { web: 1, email: 2, telephone: 3, "source-anchor": 4 };
@@ -2661,7 +2667,7 @@ function decodeDisplayList(input) {
   const reader = new BinaryReader(bytes);
   if (reader.ascii(4) !== "WPDL") throw new Error("display list has an invalid magic value");
   const version = reader.u16();
-  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12) {
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6 && version !== 7 && version !== 8 && version !== 9 && version !== 10 && version !== 11 && version !== 12 && version !== 13) {
     throw new Error(`unsupported display-list version ${version}`);
   }
   if (reader.u16() !== 0) throw new Error("display-list reserved flags are non-zero");
@@ -2967,9 +2973,21 @@ function readCommand(reader, version, inlineImages = [], declaredImageCount = 0)
           const eastAsianFontFamily = reader.utf8Blob();
           const complexScriptFontFamily = reader.utf8Blob();
           const hyperlink = version >= 11 ? reader.utf8Blob() : "";
-          const preserveWhitespace = version >= 12 && reader.u8() !== 0;
+          const flags = version >= 12 ? reader.u8() : 0;
+          const preserveWhitespace = (flags & 1) !== 0;
+          let formula;
+          if (version >= 13 && (flags & 2) !== 0) {
+            const partName = reader.utf8Blob();
+            const relationshipId = reader.utf8Blob();
+            const width = reader.u32();
+            const height = reader.u32();
+            if (!partName || !relationshipId || !width || !height || width > 64e3 || height > 16e3) throw new RangeError("invalid inline formula");
+            const resource = declaredImageCount + inlineImages.push({ partName, relationshipId }) - 1;
+            formula = { resource, width: width / 1e3, height: height / 1e3 };
+          }
           runs.push({
             ...preserveWhitespace ? { preserveWhitespace: true } : {},
+            ...formula === void 0 ? {} : { formula },
             text,
             style,
             eastAsianFontFamily: eastAsianFontFamily || void 0,

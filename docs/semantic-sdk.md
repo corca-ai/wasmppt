@@ -245,3 +245,25 @@ resource failures and work limits still reject the revision globally.
 `assertComplete()`, `exportPptx()` and `exportHtml()` reject an incomplete
 snapshot, including explicit page selections. A partial preview cannot silently
 become a downloadable deck with missing authored content.
+
+## Inline equations
+
+Use `DeckRichTextRun.math` for an equation inside a paragraph or table cell. Supply a registered
+SVG `assetId`, positive `width` and `height` in thousandths of an em, and optional Presentation
+MathML in `mathml`. Set the run's `text` to readable TeX for fallback. Keep linked or code
+content in ordinary text runs. Display equations still use their own block.
+
+### Portable browser export
+
+Use `exportPortablePptx(snapshot, options)` from `/browser` to add standard PNG alternatives
+for importers that lose Office Math in tables and text boxes. Supply a trusted XML parser and
+bounded ZIP unpack and pack callbacks. This buffered export retains the snapshot, renders only
+pages with inline math and limits additional PNG data to 64 MiB. The streaming export remains
+available for applications without a browser canvas.
+
+The DrawingML 2014 choice keeps editable shapes and equations. Keynote 15 accepts the earlier
+DrawingML 2010 namespace but silently loses table equations, so the portable export selects
+the later capability for the native branch. Other importers get one PNG per affected shape,
+including the entire table if a cell contains an equation. Shapes containing hyperlinks use
+editable TeX fallback text to keep individual targets clickable. The generated v3 layout
+omits its unused picture prompt. Source templates remain unchanged.

@@ -369,6 +369,7 @@ impl SlideWriter<'_> {
                     .into_iter()
                     .map(|line| Paragraph {
                         runs: vec![RichTextRun {
+                            math: None,
                             text: line,
                             marks: wasmppt_deck::TextMarks {
                                 inline_code: true,
@@ -796,11 +797,22 @@ impl SlideWriter<'_> {
                 .map(|link| self.hyperlink(link))
                 .transpose()?
                 .flatten();
-            self.xml.push_str("<a:r><a:rPr lang=\"en-US\"");
             let font_size = requested
                 .filter(|size| *size > 0)
                 .or_else(|| style.and_then(|style| style.font_size))
                 .unwrap_or(1_800);
+            let color = style
+                .and_then(|s| s.color.as_ref())
+                .map_or_else(|| theme_rgb(self.theme, "dk1", 0), |c| c.rgb & 0x00ff_ffff);
+            let equation = run
+                .math
+                .as_ref()
+                .and_then(|m| m.mathml.as_deref())
+                .and_then(|m| crate::math::equation(m, font_size, color));
+            if let Some(native) = &equation {
+                self.xml.push_str(&format!(r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><mc:Choice Requires="a14"><a14:m><m:oMath>{native}</m:oMath></a14:m></mc:Choice><mc:Fallback>"#));
+            }
+            self.xml.push_str(r#"<a:r><a:rPr lang="en-US""#);
             self.xml.push_str(&format!(" sz=\"{font_size}\""));
             if run.marks.bold || style.and_then(|style| style.bold).unwrap_or(false) {
                 self.xml.push_str(" b=\"1\"");
@@ -838,6 +850,28 @@ impl SlideWriter<'_> {
                 self.xml
                     .push_str(&format!("<a:hlinkClick r:id=\"{}\"/>", xml_attr(&id)));
             }
+            if let Some(math) = &run.math {
+                let id = self.take_relationship_id()?;
+                let media = self
+                    .media
+                    .get(&PreparedMediaKey::Inline(math.resource_id, color))
+                    .ok_or_else(|| {
+                        ComposeError::new(
+                            ComposeErrorCode::InvalidContract,
+                            "missing inline math SVG",
+                        )
+                    })?;
+                let target = xml_attr(
+                    media
+                        .part_name
+                        .strip_prefix("ppt/")
+                        .unwrap_or(&media.part_name),
+                );
+                self.relationships.push_str(&format!(
+                    r#"<Relationship Id="{id}" Type="{OFFICE_REL}/image" Target="../{target}"/>"#
+                ));
+                self.xml.push_str(&format!(r#"<a:extLst><a:ext uri="{{D50E383B-5783-4802-87CB-77910D63CA7A}}"><w:formula xmlns:w="urn:wasmppt:inline-math:1" r:embed="{id}" width="{}" height="{}"/></a:ext></a:extLst>"#,math.width,math.height));
+            }
             self.xml.push_str(
                 if !compact
                     && (run.text.starts_with(char::is_whitespace)
@@ -850,6 +884,9 @@ impl SlideWriter<'_> {
             );
             self.xml.push_str(&xml_text(&run.text));
             self.xml.push_str("</a:t></a:r>");
+            if equation.is_some() {
+                self.xml.push_str("</mc:Fallback></mc:AlternateContent>");
+            }
         }
         self.xml.push_str("<a:endParaRPr/></a:p>");
         Ok(())
@@ -1044,7 +1081,7 @@ fn slice_rich_text(
     slice: FragmentSlice,
 ) -> Result<Vec<RichTextRun>, ComposeError> {
     let (start, end) = match slice {
-        FragmentSlice::Whole => (0, text.plain_text().len()),
+        FragmentSlice::Whole => (0, text.layout_text().len()),
         FragmentSlice::Text { start, end } => (start as usize, end as usize),
         _ => {
             return Err(ComposeError::new(
@@ -1056,7 +1093,7 @@ fn slice_rich_text(
     let mut output = Vec::new();
     let mut offset = 0usize;
     for run in &text.runs {
-        let run_end = offset.checked_add(run.text.len()).ok_or_else(|| {
+        let run_end = offset.checked_add(run.layout_text().len()).ok_or_else(|| {
             ComposeError::new(ComposeErrorCode::WorkLimit, "rich-text byte count overflow")
         })?;
         let overlap_start = start.max(offset);
@@ -1064,14 +1101,19 @@ fn slice_rich_text(
         if overlap_start < overlap_end {
             let local_start = overlap_start - offset;
             let local_end = overlap_end - offset;
-            let selected = run.text.get(local_start..local_end).ok_or_else(|| {
-                ComposeError::new(
-                    ComposeErrorCode::InvalidContract,
-                    "text slice is not on UTF-8 boundaries",
-                )
-            })?;
+            let selected = run
+                .layout_text()
+                .get(local_start..local_end)
+                .ok_or_else(|| {
+                    ComposeError::new(
+                        ComposeErrorCode::InvalidContract,
+                        "text slice is not on UTF-8 boundaries",
+                    )
+                })?;
             let mut selected_run = run.clone();
-            selected_run.text = selected.to_owned();
+            if run.math.is_none() {
+                selected_run.text = selected.to_owned();
+            }
             output.push(selected_run);
         }
         offset = run_end;
@@ -1178,6 +1220,7 @@ fn append_list(
                 SemanticContent::Code(code) => wasmppt_deck::logical_code_lines(&code.code)
                     .map(|line| {
                         vec![RichTextRun {
+                            math: None,
                             text: line.to_owned(),
                             marks: wasmppt_deck::TextMarks {
                                 inline_code: true,
@@ -1279,7 +1322,7 @@ fn table_row_lengths(
                 .map(|(cell, width)| {
                     let capacity = u64::try_from(*width / 110_000).unwrap_or(1).max(1);
                     let characters =
-                        u64::try_from(cell.content.plain_text().chars().count().max(1))
+                        u64::try_from(cell.content.layout_text().chars().count().max(1))
                             .unwrap_or(u64::MAX);
                     characters.div_ceil(capacity).max(1)
                 })
@@ -1345,7 +1388,7 @@ fn theme_rgb(theme: &TemplateTheme, slot: &str, fallback: u32) -> u32 {
         .map_or(fallback, |color| color.rgb & 0x00ff_ffff)
 }
 
-fn grayscale_rgb(rgb: u32) -> u32 {
+pub(crate) fn grayscale_rgb(rgb: u32) -> u32 {
     let gray =
         (((rgb >> 16) & 0xff) * 299 + ((rgb >> 8) & 0xff) * 587 + (rgb & 0xff) * 114 + 500) / 1_000;
     (gray << 16) | (gray << 8) | gray
@@ -1478,6 +1521,7 @@ mod tests {
             role,
             SemanticContent::Text(RichText {
                 runs: vec![RichTextRun {
+                    math: None,
                     text: "Value ".to_owned(),
                     marks: Default::default(),
                     hyperlink: None,
@@ -1528,6 +1572,7 @@ mod tests {
                 "Inline text",
                 &[Paragraph::rich(
                     vec![RichTextRun {
+                        math: None,
                         text: " stretches them".to_owned(),
                         marks: Default::default(),
                         hyperlink: None,
@@ -1561,6 +1606,7 @@ mod tests {
             role,
             SemanticContent::Text(RichText {
                 runs: vec![RichTextRun {
+                    math: None,
                     text: "The ".to_owned(),
                     marks: Default::default(),
                     hyperlink: None,
@@ -1572,6 +1618,7 @@ mod tests {
             role,
             SemanticContent::Text(RichText {
                 runs: vec![RichTextRun {
+                    math: None,
                     text: "unit ".to_owned(),
                     marks: Default::default(),
                     hyperlink: None,

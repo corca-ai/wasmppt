@@ -19,6 +19,7 @@ pub(crate) enum PreparedMediaKey {
     Formula(StableId),
     FormulaFallback(StableId),
     Resource(StableId),
+    Inline(StableId, u32),
 }
 
 pub(crate) fn prepare_media(

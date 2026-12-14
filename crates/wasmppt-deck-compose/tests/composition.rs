@@ -163,6 +163,7 @@ fn formula_fallback_png() -> Vec<u8> {
 fn rich(text: &str) -> RichText {
     RichText {
         runs: vec![RichTextRun {
+            math: None,
             text: text.to_owned(),
             marks: TextMarks {
                 bold: true,
@@ -194,6 +195,7 @@ fn fixture() -> (Vec<u8>, DeckSpec, DeckTemplatePlan, DeckPlan) {
         split: SplitPolicy::Never,
         content: SemanticContent::Text(RichText {
             runs: vec![RichTextRun {
+                math: None,
                 text: "nested item".to_owned(),
                 marks: Default::default(),
                 hyperlink: None,
@@ -207,6 +209,7 @@ fn fixture() -> (Vec<u8>, DeckSpec, DeckTemplatePlan, DeckPlan) {
         split: SplitPolicy::Never,
         content: SemanticContent::Text(RichText {
             runs: vec![RichTextRun {
+                math: None,
                 text: "child".to_owned(),
                 marks: Default::default(),
                 hyperlink: None,
@@ -822,6 +825,7 @@ fn composes_split_editable_table_and_chart_with_live_export_parity() {
         source: range(u32::from(value), u32::from(value) + 1),
         content: RichText {
             runs: vec![RichTextRun {
+                math: None,
                 text: text.to_owned(),
                 marks: Default::default(),
                 hyperlink: None,

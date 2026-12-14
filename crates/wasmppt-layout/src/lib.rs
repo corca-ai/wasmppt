@@ -260,7 +260,16 @@ pub struct TextWarp {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InlineFormula {
+    pub relationship_id: String,
+    pub part_name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedTextRun {
+    pub formula: Option<InlineFormula>,
     pub text: String,
     /// Explicit DrawingML text whitespace preservation, including authored indentation.
     pub preserve_whitespace: bool,

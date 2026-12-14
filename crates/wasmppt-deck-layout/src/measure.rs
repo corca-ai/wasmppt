@@ -231,7 +231,7 @@ impl<'a> Measurer<'a> {
             SemanticContent::Table(table) => table.rows.iter().any(|row| {
                 row.cells
                     .iter()
-                    .any(|cell| !cell.content.plain_text().is_empty())
+                    .any(|cell| !cell.content.layout_text().is_empty())
             }),
             _ => false,
         };
@@ -364,7 +364,7 @@ impl<'a> Measurer<'a> {
                 table_width_demand_by(table, line_height, &|text, header| {
                     let (font_size, line_height) =
                         table_type_metrics(font_size, line_height, header);
-                    width_demand(&text.plain_text(), line_height, &|range| {
+                    width_demand(&text.layout_text(), line_height, &|range| {
                         self.inline_rich_advance(text, range, &cell_region, font_size)
                     })
                 })
@@ -646,11 +646,16 @@ impl<'a> Measurer<'a> {
         let mut offset = 0;
         let mut advance = 0i64;
         for run in &text.runs {
-            let end = offset + run.text.len();
+            let end = offset + run.layout_text().len();
             let left = range.start.max(offset);
             let right = range.end.min(end);
             if left < right {
-                let segment = &run.text[left - offset..right - offset];
+                let segment = &run.layout_text()[left - offset..right - offset];
+                if let Some(math) = &run.math {
+                    advance = advance.saturating_add(math.advance(font_size_to_emu(size)));
+                    offset = end;
+                    continue;
+                }
                 let code = run.marks.inline_code;
                 let family = if code {
                     Some(wasmppt_deck::CODE_TYPEFACE)
@@ -779,13 +784,24 @@ fn measured_table_row_height(
         .iter()
         .enumerate()
         .map(|(index, cell)| {
-            let text = cell.content.plain_text();
+            let text = cell.content.layout_text();
             let column_width = column_widths
                 .get(index)
                 .copied()
                 .unwrap_or(1)
                 .saturating_sub(2 * wasmppt_deck::TABLE_CELL_PADDING_X)
                 .max(1);
+            if cell.content.runs.iter().any(|run| run.math.is_some()) {
+                return rich_lines(
+                    &cell.content,
+                    FragmentSlice::Whole,
+                    column_width,
+                    font,
+                    None,
+                    font_size,
+                    None,
+                );
+            }
             font.and_then(|face| {
                 shaped_lines(
                     face.bytes.as_ref(),
@@ -938,7 +954,13 @@ fn table_width_demand(
 ) -> WidthDemand {
     table_width_demand_by(table, line_height, &|text, header| {
         let (font_size, line_height) = table_type_metrics(font_size, line_height, header);
-        text_width_demand(&text.plain_text(), font, font_size, line_height)
+        if text.runs.iter().any(|run| run.math.is_some()) {
+            width_demand(&text.layout_text(), line_height, &|range| {
+                rich_advance(text, range, font, None, font_size)
+            })
+        } else {
+            text_width_demand(&text.layout_text(), font, font_size, line_height)
+        }
     })
 }
 
@@ -1068,9 +1090,9 @@ fn measure_content(
     slice: FragmentSlice,
 ) -> (String, u32, u32, Option<(u32, u32)>) {
     match (&node.content, slice) {
-        (SemanticContent::Text(text), FragmentSlice::Whole) => (text.plain_text(), 0, 0, None),
+        (SemanticContent::Text(text), FragmentSlice::Whole) => (text.layout_text(), 0, 0, None),
         (SemanticContent::Text(text), FragmentSlice::Text { start, end }) => {
-            let text = text.plain_text();
+            let text = text.layout_text();
             (
                 text.get(start as usize..end as usize)
                     .unwrap_or("")
@@ -1123,7 +1145,7 @@ fn list_text(list: &wasmppt_deck::ListContent, start: u32, end: u32) -> String {
 
 fn collect_list_item_text(item: &wasmppt_deck::ListItem, output: &mut Vec<String>) {
     output.extend(item.blocks.iter().filter_map(|node| match &node.content {
-        SemanticContent::Text(text) => Some(text.plain_text()),
+        SemanticContent::Text(text) => Some(text.layout_text()),
         SemanticContent::Code(code) => Some(code.code.clone()),
         _ => None,
     }));
@@ -1417,12 +1439,14 @@ fn rich_advance(
     let mut offset = 0usize;
     let mut advance = 0i64;
     for run in &text.runs {
-        let end = offset + run.text.len();
+        let end = offset + run.layout_text().len();
         let left = range.start.max(offset);
         let right = range.end.min(end);
         if left < right {
-            let segment = &run.text[left - offset..right - offset];
-            advance = advance.saturating_add(if run.marks.inline_code {
+            let segment = &run.layout_text()[left - offset..right - offset];
+            advance = advance.saturating_add(if let Some(math) = &run.math {
+                math.advance(font_size_to_emu(size))
+            } else if run.marks.inline_code {
                 code_advance(segment, code_font, size)
             } else {
                 text_advance(segment, font, size)
@@ -1444,7 +1468,7 @@ fn marked_width_demand(
     size: u32,
     line_height: Emu,
 ) -> WidthDemand {
-    let plain = text.plain_text();
+    let plain = text.layout_text();
     let (start, end) = match slice {
         FragmentSlice::Text { start, end } => (start as usize, end as usize),
         _ => (0, plain.len()),
@@ -1521,6 +1545,7 @@ fn wrapped_rich_lines(
         value.runs.insert(
             0,
             wasmppt_deck::RichTextRun {
+                math: None,
                 text: label.to_owned(),
                 marks: text
                     .runs
@@ -1535,7 +1560,7 @@ fn wrapped_rich_lines(
     let extra = prefix.map_or(0, |(label, minimum)| {
         minimum.saturating_sub(advance(text, 0..label.len())).max(0)
     });
-    let plain = text.plain_text();
+    let plain = text.layout_text();
     let (start, end) = match slice {
         FragmentSlice::Text { start, end } => (start as usize, end as usize),
         _ => (0, plain.len()),
@@ -1544,13 +1569,25 @@ fn wrapped_rich_lines(
     let continuation_width = width
         .saturating_sub(prefix.map_or(0, |(_, minimum)| minimum))
         .max(1);
-    wrapped_lines_with_continuation(selected, width, continuation_width, &|range| {
+    let lines = wrapped_lines_with_continuation(selected, width, continuation_width, &|range| {
         Some(
             advance(text, start + range.start..start + range.end)
                 .saturating_add(if range.start == 0 { extra } else { 0 }),
         )
     })
-    .unwrap_or(1)
+    .unwrap_or(1);
+    let mut offset = 0;
+    let mut extra_lines = 0u32;
+    for run in &text.runs {
+        if let Some(math) = &run.math {
+            if (start..end).contains(&offset) {
+                extra_lines =
+                    extra_lines.saturating_add(math.height.div_ceil(1200).saturating_sub(1));
+            }
+        }
+        offset += run.layout_text().len();
+    }
+    lines.saturating_add(extra_lines)
 }
 
 fn font_size_to_emu(font_size: u32) -> Emu {
@@ -1586,6 +1623,7 @@ mod tests {
     fn rich(text: &str) -> RichText {
         RichText {
             runs: vec![RichTextRun {
+                math: None,
                 text: text.to_owned(),
                 marks: TextMarks::default(),
                 hyperlink: None,

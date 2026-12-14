@@ -195,3 +195,10 @@ reordering, target drift, geometry, continuation metadata, and derived IDs.
   continuation policy.
 - [Editable deck composition](deck-compose.md) defines PresentationML, media, overlay, and
   streamed-export behavior.
+
+## Inline equation encoding
+
+WDSF v6 rich text uses bit 4 of the marks byte for math. When set, the byte is followed by
+a resource ID, two unsigned 32-bit dimensions in thousandths of an em and an optional MathML
+string. Plain runs keep their original encoding. Readers rejecting reserved bits require an
+upgrade before consuming decks with this extension.

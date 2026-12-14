@@ -552,6 +552,7 @@ fn rich_spec() -> DeckSpec {
             split: SplitPolicy::Never,
             content: SemanticContent::Text(RichText {
                 runs: vec![RichTextRun {
+                    math: None,
                     text: "Quarterly ".to_owned(),
                     marks: TextMarks {
                         bold: true,
@@ -936,6 +937,7 @@ fn list_item(identity: u8, source: &str, start: u32, end: u32, text: &str) -> Li
 fn plain(text: &str) -> RichText {
     RichText {
         runs: vec![RichTextRun {
+            math: None,
             text: text.to_owned(),
             marks: TextMarks::default(),
             hyperlink: None,

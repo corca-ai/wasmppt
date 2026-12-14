@@ -160,3 +160,11 @@ Generated text boxes explicitly use `a:noAutofit`: the resolved font size and
 shape bounds already encode the semantic planner's decision. No renderer-only
 geometry correction is allowed. A partial plan composes ready pages solely for
 preview; the Wasm generation entrypoint and public SDK refuse its export.
+
+## Inline equations
+
+Composition colors each equation SVG for its region. A bounded Presentation MathML reader
+translates supported tokens, groups, scripts, radicals, fractions, limits and matrices to
+Office Math inside an `a14:m` choice. The fallback text run carries the SVG relationship and
+dimensions in an extension for preview. Missing or unsupported MathML keeps the fallback
+without affecting adjacent runs. No input XML is copied into Office markup.

@@ -90,7 +90,13 @@ class Writer {
     this.vector(value.runs, run => {
       this.string(run.text)
       this.byte(Number(run.marks?.bold ?? false) | (Number(run.marks?.italic ?? false) << 1)
-        | (Number(run.marks?.strikethrough ?? false) << 2) | (Number(run.marks?.inlineCode ?? false) << 3))
+        | (Number(run.marks?.strikethrough ?? false) << 2) | (Number(run.marks?.inlineCode ?? false) << 3)
+        | (Number(run.math != null) << 4))
+      if (run.math != null) {
+        this.asset(run.math.assetId)
+        this.u32(run.math.width); this.u32(run.math.height)
+        this.optionalString(run.math.mathml)
+      }
       this.bool(run.hyperlink != null)
       if (run.hyperlink != null) {
         const tags: Record<DeckHyperlink['kind'], number> = { web: 1, email: 2, telephone: 3, 'source-anchor': 4 }

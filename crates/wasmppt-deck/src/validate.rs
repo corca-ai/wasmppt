@@ -236,6 +236,7 @@ impl SpecValidator<'_> {
                     );
                 }
                 for run in &text.runs {
+                    self.math_run(run, node);
                     if run.text.len() > self.limits.max_string_bytes {
                         self.error(
                             DeckDiagnosticCode::INVALID_SEMANTIC_CONTENT,
@@ -311,6 +312,9 @@ impl SpecValidator<'_> {
                     for cell in &row.cells {
                         self.id(cell.id, Some(&cell.source), "table cell");
                         self.source(&cell.source, Some(cell.id));
+                        for run in &cell.content.runs {
+                            self.math_run(run, node);
+                        }
                         if cell.content.runs.is_empty() {
                             self.error(
                                 DeckDiagnosticCode::INVALID_SEMANTIC_CONTENT,
@@ -402,6 +406,29 @@ impl SpecValidator<'_> {
             }
             for child in &item.children {
                 self.list(child, &item.source, depth + 1);
+            }
+        }
+    }
+
+    fn math_run(&mut self, run: &crate::RichTextRun, node: &SemanticNode) {
+        if let Some(math) = &run.math {
+            self.resource(math.resource_id, node);
+            if run.text.is_empty()
+                || run.hyperlink.is_some()
+                || run.marks.inline_code
+                || !(1..=64000).contains(&math.width)
+                || !(1..=16000).contains(&math.height)
+                || math
+                    .mathml
+                    .as_ref()
+                    .is_some_and(|m| m.len() > self.limits.max_string_bytes.min(65536))
+            {
+                self.error(
+                    DeckDiagnosticCode::INVALID_SEMANTIC_CONTENT,
+                    Some(&node.source),
+                    Some(node.id),
+                    "invalid inline equation",
+                );
             }
         }
     }
@@ -648,7 +675,7 @@ fn index_node<'a>(
     }
     let domain = match (&node.content, node.split) {
         (SemanticContent::Text(text), SplitPolicy::Text) => {
-            CoverageDomain::Text(text.plain_text().len() as u32)
+            CoverageDomain::Text(text.layout_text().len() as u32)
         }
         (SemanticContent::List(list), SplitPolicy::ListItems) => {
             CoverageDomain::ListItems(list.items.len() as u32)
@@ -1201,7 +1228,7 @@ fn validate_coverage(
             CoverageDomain::Whole => validate_whole(*id, &slices, report),
             CoverageDomain::Text(end) => {
                 let text = match &nodes[id].node.content {
-                    SemanticContent::Text(text) => Some(text.plain_text()),
+                    SemanticContent::Text(text) => Some(text.layout_text()),
                     _ => None,
                 };
                 validate_intervals(*id, &slices, end, SliceKind::Text, text.as_deref(), report)

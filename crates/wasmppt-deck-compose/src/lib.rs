@@ -1,5 +1,6 @@
 //! Loss-aware composition of host-neutral deck plans into editable PresentationML overlays.
 
+mod math;
 mod media;
 mod package_xml;
 mod slide;
@@ -175,6 +176,46 @@ impl DeckComposer {
             .collect::<BTreeMap<_, _>>();
         let formula_svg_nodes = formula_svg_node_ids(&nodes);
         let mut prepared = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        for page in &plan.pages {
+            for region in &page.regions {
+                let style = regions[&region.template_region_id].text_levels.first();
+                let foreground = style.and_then(|s| s.color.as_ref()).map_or_else(
+                    || theme_rgb(&template.theme, "dk1", 0),
+                    |color| color.rgb & 0x00ff_ffff,
+                );
+                for fragment in &region.fragments {
+                    let node = nodes[&fragment.source_node_id];
+                    let color = if matches!(node.content, SemanticContent::Table(_)) {
+                        slide::grayscale_rgb(theme_rgb(&template.theme, "dk1", 0x0017_2033))
+                    } else {
+                        foreground
+                    };
+                    if !visited.insert((node.id, color)) {
+                        continue;
+                    }
+                    let mut ids = BTreeSet::new();
+                    inline_resources(node, &mut ids);
+                    for id in ids {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            prepared.entry(PreparedMediaKey::Inline(id, color))
+                        {
+                            let resource = resources.get(&id).ok_or_else(|| {
+                                ComposeError::new(
+                                    ComposeErrorCode::InvalidContract,
+                                    "missing inline formula",
+                                )
+                            })?;
+                            let mut media =
+                                prepare_formula_media(resource, id, color, compose_limits)?;
+                            media.part_name =
+                                format!("ppt/media/inline-{}-{color:06x}.svg", stable_id_hex(id));
+                            slot.insert(media);
+                        }
+                    }
+                }
+            }
+        }
         for node in nodes.values() {
             let (resource_id, key, fallback) = match &node.content {
                 SemanticContent::Image(image) => (
@@ -513,6 +554,36 @@ fn ensure_editable_list(list: &wasmppt_deck::ListContent) -> Result<(), ComposeE
         }
     }
     Ok(())
+}
+
+fn inline_resources(node: &SemanticNode, ids: &mut BTreeSet<StableId>) {
+    fn list_resources(list: &wasmppt_deck::ListContent, ids: &mut BTreeSet<StableId>) {
+        for item in &list.items {
+            for block in &item.blocks {
+                inline_resources(block, ids);
+            }
+            for child in &item.children {
+                list_resources(child, ids);
+            }
+        }
+    }
+    let mut rich = |text: &wasmppt_deck::RichText| {
+        ids.extend(
+            text.runs
+                .iter()
+                .filter_map(|r| r.math.as_ref().map(|m| m.resource_id)),
+        )
+    };
+    match &node.content {
+        SemanticContent::Table(table) => table
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .for_each(|cell| rich(&cell.content)),
+        SemanticContent::List(list) => list_resources(list, ids),
+        SemanticContent::Text(text) => rich(text),
+        _ => {}
+    }
 }
 
 fn index_nodes(spec: &DeckSpec) -> BTreeMap<StableId, &SemanticNode> {

@@ -28,6 +28,8 @@ export interface DeckHyperlink {
 }
 
 export interface DeckRichTextRun {
+  /** SVG for display, optional presentation MathML for native Office equations. Sizes are thousandths of an em. */
+  readonly math?: { readonly assetId: string; readonly width: number; readonly height: number; readonly mathml?: string }
   readonly text: string
   readonly marks?: DeckTextMarks
   readonly hyperlink?: DeckHyperlink | null

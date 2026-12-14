@@ -351,3 +351,28 @@ test('source offsets match UTF-8 encoding across scalar widths and lone surrogat
     assert.equal(source.toUtf16(utf8), utf16)
   }
 })
+
+test('inline math travels with rich runs and is revision owned', async t => {
+  const { engine, deck, template } = await fixture(t)
+  const svg = await engine.registerAsset({ mediaType: 'image/svg+xml',
+    bytes: new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="18" height="12"><path d="M0 0L18 12"/></svg>') })
+  t.after(() => svg.dispose())
+  const source = spec('Energy ')
+  const runs = source.slides[0].nodes[0].content.text.runs
+  const math = { assetId: svg.id, width: 1450, height: 920,
+    mathml: '<math><msup><mi>x</mi><mn>2</mn></msup></math>' }
+  runs.push({ text: 'x^2', math })
+  const first = await replace(deck, template, source)
+  t.after(() => first.dispose())
+  math.width = 0
+  const invalid = await deck.replace({ template, spec: source })
+  assert.equal(invalid.ok, false)
+  const scene = await first.resolvePage(first.pages[0].id)
+  const formula = scene.commands.flatMap(c => c.kind === 'draw-rich-text'
+    ? c.frame.paragraphs.flatMap(p => p.runs) : []).filter(r => r.formula)
+  assert.equal(formula.length, 1)
+  assert.equal(formula[0].text, 'x^2')
+  assert.equal(formula[0].formula.width, 1.45)
+  assert.match(scene.images[formula[0].formula.resource].partName, /inline-.*\.svg$/u)
+  assert.ok((await pptx(first)).length)
+})

@@ -318,7 +318,7 @@ async function compareArchives(sourcePath, outputPath) {
   }
 }
 
-function parseZip(bytes) {
+export function parseZip(bytes) {
   const eocd = findEndOfCentralDirectory(bytes)
   const count = bytes.readUInt16LE(eocd + 10)
   let offset = bytes.readUInt32LE(eocd + 16)
@@ -359,7 +359,7 @@ function findEndOfCentralDirectory(bytes) {
   throw new Error('ZIP end-of-central-directory record is missing')
 }
 
-function inflateEntry(entry) {
+export function inflateEntry(entry) {
   if (entry.method === 0) return entry.compressed
   if (entry.method === 8) return inflateRawSync(entry.compressed)
   throw new Error(`unsupported ZIP compression method ${entry.method} in ${entry.name}`)

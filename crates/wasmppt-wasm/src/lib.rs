@@ -2151,6 +2151,7 @@ mod tests {
             split: SplitPolicy::Never,
             content: SemanticContent::Text(RichText {
                 runs: vec![RichTextRun {
+                    math: None,
                     text: value.to_owned(),
                     marks: TextMarks::default(),
                     hyperlink: None,
@@ -2253,6 +2254,7 @@ mod tests {
                 split: SplitPolicy::Text,
                 content: SemanticContent::Text(RichText {
                     runs: vec![RichTextRun {
+                        math: None,
                         text: text.to_owned(),
                         marks: TextMarks::default(),
                         hyperlink: None,

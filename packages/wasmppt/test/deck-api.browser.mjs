@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { checkInlineMathBrowserApi } from './inline-math.browser.mjs'
+import { checkInlineMathBrowserApi, checkRunMath } from './inline-math.browser.mjs'
 import { checkProseGutterBrowserApi } from './prose-gutter.browser.mjs'
 
 const spec = (text, presentation = 'seminar') => ({ key: 'browser', layout: { presentation, imageFit: 'contain' }, slides: [
@@ -11,6 +11,7 @@ const spec = (text, presentation = 'seminar') => ({ key: 'browser', layout: { pr
 /** Browser-owned contracts: font registration, paint publication, hit testing and closed HTML. */
 export async function checkDeckBrowserApi(page) {
   await checkProseGutterBrowserApi(page)
+  await checkRunMath(page)
   await checkInlineMathBrowserApi(page)
   await checkInlineMathBrowserApi(page, true, '/inline-math-monospace.potx')
   const facts = await page.evaluate(async ({ before, after }) => {
